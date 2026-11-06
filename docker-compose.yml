@@ -1,0 +1,16 @@
+services:
+  seadex-indexer:
+    build: .
+    # Or use pre-built image once published:
+    # image: ghcr.io/hoondyr/seadex-indexer:latest
+    container_name: seadex-indexer
+    restart: unless-stopped
+    ports:
+      - "3232:3232"
+    environment:
+      # Optional overrides (all have sensible defaults)
+      # - PORT=3232
+      # - RESULT_CACHE_TTL=7200      # 2 hours
+      # - MAPPING_REFRESH_INTERVAL=86400  # 24 hours
+      # - NYAA_BATCH_INTERVAL=1.0      # seconds between Nyaa requests
+      # - LOG_LEVEL=INFO
