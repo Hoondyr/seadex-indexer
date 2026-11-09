@@ -6,9 +6,10 @@ The AniBridge schema uses descriptor keys in the form:
 
 e.g. tvdb_show:359274:s1, anilist:101348, tmdb_movie:1218925, imdb_movie:tt30472557
 
-We build two reverse indexes at startup:
+We build three reverse indexes at startup:
   - (tvdb_id, season) -> {anilist_id, ...}
-  - (tmdb_movie_id | imdb_movie_id)  -> {anilist_id, ...}
+  - tmdb_movie_id     -> {anilist_id, ...}
+  - imdb_movie_id     -> {anilist_id, ...}
 """
 
 import asyncio
@@ -19,6 +20,8 @@ from datetime import datetime, timezone
 from typing import Dict, Optional, Set, Tuple
 
 import httpx
+
+from .config import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -137,13 +140,21 @@ async def load_mappings() -> None:
 
     url = "https://github.com/anibridge/anibridge-mappings/releases/latest/download/mappings.min.json"
     logger.info(f"Fetching AniBridge mappings from {url}")
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
         resp = await client.get(url)
         resp.raise_for_status()
         raw = resp.text
 
     # Parse + build off the event loop, then swap the live indexes atomically
     tvdb, tmdb_movie, imdb_movie = await asyncio.to_thread(_parse_and_build, raw)
+    # A file that parses but builds an empty index (e.g. an AniBridge schema
+    # change) must not replace working indexes - raise and keep the old ones
+    if not (tvdb and tmdb_movie and imdb_movie):
+        raise ValueError(
+            f"AniBridge mappings built an empty index (tvdb={len(tvdb)}, "
+            f"tmdb_movie={len(tmdb_movie)}, imdb_movie={len(imdb_movie)}) - "
+            f"keeping the previous indexes"
+        )
     _tvdb_index = tvdb
     _tmdb_movie_index = tmdb_movie
     _imdb_movie_index = imdb_movie

@@ -1,5 +1,9 @@
 from pydantic_settings import BaseSettings
 
+# Sent on every outgoing request so SeaDex / Nyaa / AniList maintainers can
+# see where the traffic comes from (not configurable)
+USER_AGENT = "seadex-indexer (+https://github.com/Hoondyr/seadex-indexer)"
+
 
 class Settings(BaseSettings):
     # Server

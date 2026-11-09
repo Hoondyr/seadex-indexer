@@ -3,38 +3,39 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
+from html import unescape
 from typing import Optional
 
 import httpx
 
-from .config import settings
+from .config import USER_AGENT, settings
 
 logger = logging.getLogger(__name__)
 
-_HTML_ENTITIES = {
-    "&#39;": "'",
-    "&amp;": "&",
-    "&quot;": '"',
-    "&lt;": "<",
-    "&gt;": ">",
-    "&#x27;": "'",
-    "&#x2F;": "/",
-}
-
+# Checked in order with a substring match, so "Bytes" must come before "Byte"
 _SIZE_UNITS = {
+    "TiB": 1099511627776,
     "GiB": 1073741824,
     "MiB": 1048576,
     "KiB": 1024,
+    "TB": 1000000000000,
     "GB": 1000000000,
     "MB": 1000000,
     "KB": 1000,
+    "Bytes": 1,
+    "Byte": 1,
 }
 
+# Returned by _fetch_one when Nyaa answers 404 - the torrent was deleted, so it
+# is skipped instead of retried or counted as a failed fetch (otherwise a dead
+# SeaDex link would flag the indexer as failing on every search for that show).
+_GONE = object()
 
-def _decode_html(text: str) -> str:
-    for entity, char in _HTML_ENTITIES.items():
-        text = text.replace(entity, char)
-    return text
+# Rate-limit state shared by every search, so concurrent searches (Sonarr and
+# Radarr at once, queued series searches) together stay within the limit.
+_sem = asyncio.Semaphore(settings.nyaa_concurrency)
+_pacer_lock = asyncio.Lock()
+_last_start = 0.0
 
 
 def _parse_size(size_str: str) -> int:
@@ -57,7 +58,7 @@ def _scrape_html(html: str, nyaa_id: str, meta: dict) -> Optional[dict]:
     if not title_match:
         return None
     title = re.sub(r"<[^>]+>", "", title_match.group(1)).strip()
-    title = _decode_html(title)
+    title = unescape(title)
 
     # File size
     size_match = re.search(
@@ -99,29 +100,30 @@ def _scrape_html(html: str, nyaa_id: str, meta: dict) -> Optional[dict]:
     }
 
 
-async def _fetch_one(
-    meta: dict,
-    client: httpx.AsyncClient,
-    sem: asyncio.Semaphore,
-    pacer_lock: asyncio.Lock,
-    last_start: list[float],
-) -> Optional[dict]:
-    """Acquire rate-limit slot then fetch and parse one Nyaa page."""
+async def _fetch_one(meta: dict, client: httpx.AsyncClient) -> object:
+    """
+    Acquire rate-limit slot then fetch and parse one Nyaa page.
+    Returns the torrent dict, _GONE if Nyaa answered 404, or None on failure.
+    """
+    global _last_start
     nyaa_id = meta["nyaaId"]
     url = f"https://nyaa.si/view/{nyaa_id}"
 
-    async with sem:
+    async with _sem:
         # Enforce minimum gap between request starts globally
-        async with pacer_lock:
+        async with _pacer_lock:
             now = asyncio.get_event_loop().time()
-            wait = (last_start[0] + settings.nyaa_batch_interval) - now
+            wait = (_last_start + settings.nyaa_batch_interval) - now
             if wait > 0:
                 await asyncio.sleep(wait)
-            last_start[0] = asyncio.get_event_loop().time()
+            _last_start = asyncio.get_event_loop().time()
 
         logger.debug(f"Fetching Nyaa page: {url}")
         try:
             resp = await client.get(url)
+            if resp.status_code == 404:
+                logger.warning(f"Nyaa torrent {nyaa_id} not found (404) - deleted from Nyaa, skipping")
+                return _GONE
             resp.raise_for_status()
             result = _scrape_html(resp.text, nyaa_id, meta)
             if result:
@@ -139,29 +141,34 @@ async def _fetch_one(
             return None
 
 
-async def fetch_all_torrents(metas: list[dict]) -> list[dict]:
+async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
     """
     Fetch Nyaa torrent pages with bounded concurrency and a global rate limit
-    on request starts. Up to nyaa_concurrency fetches run in parallel, but
-    no two requests start less than nyaa_batch_interval seconds apart.
+    on request starts. Up to nyaa_concurrency fetches run in parallel across
+    all searches, and no two requests start less than nyaa_batch_interval
+    seconds apart.
     Failed fetches are retried once through the same pacer, so a transient
     blip doesn't leave a partial result cached without its missing releases.
+    Deleted torrents (404) are skipped - not retried, not counted as failed.
+    Returns (torrents, number of fetches still failed after the retry).
     """
-    sem = asyncio.Semaphore(settings.nyaa_concurrency)
-    pacer_lock = asyncio.Lock()
-    last_start: list[float] = [0.0]
-
-    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-        tasks = [_fetch_one(meta, client, sem, pacer_lock, last_start) for meta in metas]
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
+        tasks = [_fetch_one(meta, client) for meta in metas]
         raw = await asyncio.gather(*tasks)
-        results = [r for r in raw if r is not None]
 
         failed = [meta for meta, r in zip(metas, raw) if r is None]
         if failed:
             logger.info(f"Nyaa: retrying {len(failed)} failed fetches")
-            retry_tasks = [_fetch_one(meta, client, sem, pacer_lock, last_start) for meta in failed]
+            retry_tasks = [_fetch_one(meta, client) for meta in failed]
             retry_raw = await asyncio.gather(*retry_tasks)
-            results.extend(r for r in retry_raw if r is not None)
+            raw = [r for r in raw if r is not None] + retry_raw
 
-    logger.info(f"Nyaa: fetched {len(results)}/{len(metas)} torrent pages")
-    return results
+    results = [r for r in raw if isinstance(r, dict)]
+    gone = sum(1 for r in raw if r is _GONE)
+    failed_count = sum(1 for r in raw if r is None)
+
+    summary = f"Nyaa: fetched {len(results)}/{len(metas)} torrent pages"
+    if gone or failed_count:
+        summary += f" ({gone} deleted, {failed_count} failed)"
+    logger.info(summary)
+    return results, failed_count

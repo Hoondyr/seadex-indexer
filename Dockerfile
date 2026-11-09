@@ -17,6 +17,6 @@ USER seadex
 EXPOSE 3232
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3232/health')"
+  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '3232') + '/health')"
 
 CMD ["python", "run.py"]

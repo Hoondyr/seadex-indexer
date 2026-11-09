@@ -14,7 +14,11 @@ from .config import settings
 logging.basicConfig(
     level=settings.log_level.upper(),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",  # same as the uvicorn loggers in run.py
 )
+# httpx logs every outgoing request at INFO - only show those when debugging
+if settings.log_level.upper() != "DEBUG":
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 XML_CONTENT_TYPE = "application/rss+xml; charset=utf-8"
@@ -117,12 +121,16 @@ async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[
         logger.info(f"[{mode}] anilist={anilist_ids} - no Nyaa torrents in SeaDex entries, caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl
 
-    torrents = await nyaa.fetch_all_torrents(nyaa_metas)
-    if not torrents:
+    torrents, failed = await nyaa.fetch_all_torrents(nyaa_metas)
+    if not torrents and failed:
         logger.info(f"[{mode}] anilist={anilist_ids} - all Nyaa fetches failed, returning error (not cached)")
         return torznab.error_xml("All Nyaa page fetches failed"), None
+    if not torrents:
+        # Every torrent the entry links to was deleted from Nyaa - a genuine miss
+        logger.info(f"[{mode}] anilist={anilist_ids} - all Nyaa torrents deleted (404), caching {settings.negative_cache_ttl}s")
+        return torznab.empty_xml(mode), settings.negative_cache_ttl
 
-    if len(torrents) < len(nyaa_metas):
+    if failed:
         logger.warning(
             f"[{mode}] anilist={anilist_ids} - partial result "
             f"{len(torrents)}/{len(nyaa_metas)}, caching {PARTIAL_CACHE_TTL}s"
@@ -234,9 +242,14 @@ async def radarr_api(
         logger.info(f"Cache hit: radarr anilist={anilist_ids[0]}")
         return xml_response(cached)
 
-    year = await anilist.fetch_year(anilist_ids[0])
+    year, year_ok = await anilist.fetch_year(anilist_ids[0])
     logger.info(f"radarr tmdb={tmdbid} imdb={imdbid} -> anilist={anilist_ids} year={year}")
     xml, ttl = await _search_and_build(anilist_ids, "radarr", year=year, id_attrs=id_attrs)
+    # Titles built without the year tag (AniList lookup failed) may not be
+    # recognised by Radarr - cache them briefly so the tag appears once it's back
+    if ttl is not None and not year_ok and ttl > PARTIAL_CACHE_TTL:
+        logger.info(f"radarr anilist={anilist_ids[0]} - AniList year lookup failed, caching {PARTIAL_CACHE_TTL}s")
+        ttl = PARTIAL_CACHE_TTL
     if ttl is not None:
         cache_set(cache_key, xml, ttl)
     return xml_response(xml)

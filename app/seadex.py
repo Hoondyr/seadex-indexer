@@ -4,6 +4,7 @@ from typing import Optional
 
 import httpx
 
+from .config import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ async def query_seadex(anilist_ids: list[int]) -> Optional[list[dict]]:
     page = 1
 
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
             while True:
                 params = {
                     "filter": filter_str,

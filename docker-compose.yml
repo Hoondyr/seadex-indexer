@@ -11,6 +11,8 @@ services:
       # Optional overrides (all have sensible defaults)
       # - PORT=3232
       # - RESULT_CACHE_TTL=7200      # 2 hours
+      # - NEGATIVE_CACHE_TTL=7200    # 2 hours, for shows with no SeaDex entry
       # - MAPPING_REFRESH_INTERVAL=86400  # 24 hours
       # - NYAA_BATCH_INTERVAL=1.0      # seconds between Nyaa requests
+      # - NYAA_CONCURRENCY=2           # max simultaneous Nyaa fetches
       # - LOG_LEVEL=INFO
