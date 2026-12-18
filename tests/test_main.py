@@ -325,6 +325,28 @@ def test_logs_name_the_source(ab_enabled, pipeline, caplog):
     assert "1 from AB" in summary and "1 from Nyaa" in summary
 
 
+def test_summary_has_found_and_used_lines(ab_enabled, pipeline, caplog):
+    caplog.set_level(logging.INFO, logger="app.main")
+    pipeline.update(entries=[entry(rec("Nyaa", 1, group="A"), rec("Nyaa", 3, group="B"), rec("AB", 2, group="B"),
+                                   rec("Nyaa", 5, group="C"), rec("AB", 4, group="C"))],
+                    ab_found={2}, ab_failed={4})
+    search()
+    lines = [r.getMessage() for r in caplog.records if r.name == "app.main"]
+    assert "[sonarr] anilist=[154587] - SeaDex lists 3 releases: 2 AB torrents (1 found on AB, 1 failed), 3 Nyaa torrents" in lines
+    used = lines[-1]
+    assert used.startswith("[sonarr] anilist=[154587] - using 3 results: 1 from AB, 2 from Nyaa "
+                           "(2 of 3 releases on Nyaa fallback, 0 Nyaa fetches failed) in ")
+
+
+def test_summary_when_nothing_served(ab_enabled, pipeline, caplog):
+    caplog.set_level(logging.INFO, logger="app.main")
+    pipeline.update(entries=[entry(rec("AB", 2), rec("AB", 3))], ab_found={2})
+    search()
+    lines = [r.getMessage() for r in caplog.records if r.name == "app.main"]
+    assert "[sonarr] anilist=[154587] - SeaDex lists 1 releases: 2 AB torrents (1 found on AB, 0 failed), 0 Nyaa torrents" in lines
+    assert lines[-1].startswith("[sonarr] anilist=[154587] - nothing served: 0 from AB, 0 from Nyaa (1 of 1 releases on Nyaa fallback")
+
+
 @pytest.mark.parametrize("mode", ["sonarr", "radarr"])
 def test_ab_routes_removed(mode):
     assert client.get(f"/{mode}/ab/api", params={"t": "caps"}).status_code == 404

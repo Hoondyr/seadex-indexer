@@ -182,6 +182,12 @@ async def _build_ab_first(
     ab_metas = [m for r in releases for m in r["ab"]]
     ab_found, ab_failed = await ab.lookup(ab_metas) if ab_metas else ([], set())
     by_ab_id = {t["abTorrentId"]: t for t in ab_found}
+    nyaa_listed = sum(len(r["nyaa"]) for r in releases)
+    logger.info(
+        f"[{mode}] anilist={anilist_ids} - SeaDex lists {len(releases)} releases: "
+        f"{len(ab_metas)} AB torrents ({len(ab_found)} found on AB, {len(ab_failed)} failed), "
+        f"{nyaa_listed} Nyaa torrents"
+    )
 
     from_ab: dict[int, list[dict]] = {}
     ab_failures = 0
@@ -220,23 +226,23 @@ async def _build_ab_first(
     nyaa_served = len(torrents) - ab_served
     failed = ab_failures > 0 or nyaa_failed > 0
     sources = (
-        f"{ab_served} from AB, {nyaa_served} from Nyaa, "
-        f"{len(releases) - len(from_ab)} of {len(releases)} releases on Nyaa fallback, "
-        f"{len(ab_failed)} AB lookups failed, {nyaa_failed} Nyaa fetches failed"
+        f"{ab_served} from AB, {nyaa_served} from Nyaa "
+        f"({len(releases) - len(from_ab)} of {len(releases)} releases on Nyaa fallback, "
+        f"{nyaa_failed} Nyaa fetches failed)"
     )
     elapsed = time.monotonic() - t0
 
     if not torrents and failed:
-        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served ({sources}), returning error (not cached)")
+        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served: {sources}, returning error (not cached)")
         return torznab.error_xml("All AB and Nyaa lookups failed"), None
     if not torrents:
-        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served ({sources}), caching {settings.negative_cache_ttl}s")
+        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served: {sources}, caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl
 
     ttl = PARTIAL_CACHE_TTL if failed else settings.result_cache_ttl
     log = logger.warning if failed else logger.info
     log(
-        f"[{mode}] anilist={anilist_ids} - {len(torrents)} results ({sources}) "
+        f"[{mode}] anilist={anilist_ids} - using {len(torrents)} results: {sources} "
         f"in {elapsed:.1f}s, caching {ttl}s{' (partial)' if failed else ''}"
     )
     return torznab.build_results_xml(torrents, mode, season, year, id_attrs), ttl
