@@ -67,7 +67,7 @@ Set `API_KEY` to make `/sonarr/api`, `/radarr/api` and `POST /cache/clear` answe
 
 ### AB (optional)
 
-Set `AB_USERNAME` and `AB_PASSKEY` and the same two indexers serve SeaDex's AB copy of each release when AB has it, falling back to the Nyaa copy otherwise. No extra indexers are needed.
+Set `AB_USERNAME` and `AB_PASSKEY` and the same two indexers serve the AB release of each SeaDex pick when AB has it, falling back to the Nyaa release otherwise. No extra indexers are needed.
 
 ## Sonarr / Radarr Custom Formats
 
