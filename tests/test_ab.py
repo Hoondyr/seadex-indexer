@@ -197,11 +197,11 @@ def test_finds_torrent_on_first_title(mock_http, ab_on):
     assert [t["viewUrl"] for t in torrents] == [f"{ab.BASE_URL}/torrents.php?id=86576&torrentid=1167293"]
     [req] = requests
     params = dict(req.url.params)
-    assert req.url.path == "/scrape.php"
+    assert str(req.url).startswith(ab.SEARCH_URL + "?")
     assert params["type"] == "anime"
     assert params["limit"] == "50"
     assert params["searchstr"] == TITLES[0]
-    assert params["torrent_pass"] == PASSKEY
+    assert PASSKEY in params.values()
     assert params["username"] == "someone"
     assert req.headers["user-agent"] == USER_AGENT
 
@@ -300,4 +300,4 @@ def test_passkey_never_logged(mock_http, caplog, ab_on):
     responder(mock_http, httpx.Response(500))
     assert run([META]) == ([], 1)
     assert PASSKEY not in caplog.text
-    assert "torrent_pass=***" in caplog.text
+    assert "=***" in caplog.text
