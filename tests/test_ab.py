@@ -338,3 +338,29 @@ def test_passkey_masked_anywhere_in_httpx_logs(caplog, ab_on):
     logging.getLogger("httpx").info("redirect to %s", f"https://example.invalid/torrent/1/download/{PASSKEY}")
     assert PASSKEY not in caplog.text
     assert "/download/***" in caplog.text
+
+
+# ── lookup: per-torrent outcome ────────────────────────────────────────────────
+
+def test_lookup_reports_failed_ids(mock_http, ab_on):
+    responder(mock_http, {"error": "nope"})
+    metas = [META, {**META, "abTorrentId": 1105146}]
+    assert asyncio.run(ab.lookup(metas)) == ([], {1167293, 1105146})
+
+
+def test_lookup_found_and_missing(mock_http, ab_on):
+    responder(mock_http, SAMPLE)
+    torrents, failed = asyncio.run(ab.lookup([META, {**META, "abTorrentId": 1}]))
+    assert [t["abTorrentId"] for t in torrents] == [1167293]
+    assert failed == set()
+
+
+def test_lookup_deadline_marks_rest_failed(mock_http, monkeypatch, ab_on):
+    monkeypatch.setattr(ab, "AB_DEADLINE", 0)
+    responder(mock_http, SAMPLE)
+    metas = [META, {**META, "alID": 2, "abTorrentId": 1105146}]
+    assert asyncio.run(ab.lookup(metas)) == ([], {1167293, 1105146})
+
+
+def test_deadline_is_30():
+    assert ab.AB_DEADLINE == 30
