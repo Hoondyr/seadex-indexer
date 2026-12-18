@@ -329,8 +329,8 @@ def test_ab_routes_removed(mode):
     assert client.get(f"/{mode}/ab/api", params={"t": "caps"}).status_code == 404
 
 
-def test_debug_logs_each_release_source(ab_enabled, pipeline, caplog):
-    caplog.set_level(logging.DEBUG, logger="app.main")
+def test_info_logs_each_release_source(ab_enabled, pipeline, caplog):
+    caplog.set_level(logging.INFO, logger="app.main")
     pipeline.update(entries=[entry(rec("Nyaa", 1, group="A"), rec("Nyaa", 3, group="B"), rec("AB", 2, group="B"),
                                    rec("Nyaa", 5, group="C"), rec("AB", 4, group="C"))],
                     ab_found={2}, ab_failed={4})
@@ -338,4 +338,4 @@ def test_debug_logs_each_release_source(ab_enabled, pipeline, caplog):
     lines = [r.getMessage() for r in caplog.records if r.name == "app.main"]
     assert any(l.startswith("[AB] release B") for l in lines)
     assert any(l.startswith("[Nyaa] release A") and "no AB copy" in l for l in lines)
-    assert any(l.startswith("[Nyaa] release C") and "AB lookup failed" in l for l in lines)
+    assert any(l.startswith("[AB->Nyaa] release C") and "AB lookup failed" in l for l in lines)

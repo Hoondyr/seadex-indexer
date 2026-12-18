@@ -186,16 +186,16 @@ async def _build_ab_first(
         name = (release["ab"] or release["nyaa"])[0].get("releaseGroup") or "(no group)"
         if part_ids and all(i in by_ab_id for i in part_ids):
             from_ab[index] = [by_ab_id[i] for i in part_ids]
-            logger.debug(f"[AB] release {name}: serving {len(part_ids)} AB torrent(s)")
+            logger.info(f"[AB] release {name}: serving {len(part_ids)} AB torrent(s)")
             continue
         if any(i in ab_failed for i in part_ids):
             ab_failures += 1
-            reason = "AB lookup failed"
+            prefix, reason = "[AB->Nyaa]", "AB lookup failed"
         elif part_ids:
-            reason = f"AB has {sum(i in by_ab_id for i in part_ids)}/{len(part_ids)} parts"
+            prefix, reason = "[AB->Nyaa]", f"AB has {sum(i in by_ab_id for i in part_ids)}/{len(part_ids)} parts"
         else:
-            reason = "no AB copy"
-        logger.debug(f"[Nyaa] release {name}: {reason}, using {len(release['nyaa'])} Nyaa torrent(s)")
+            prefix, reason = "[Nyaa]", "no AB copy"
+        logger.info(f"{prefix} release {name}: {reason}, using {len(release['nyaa'])} Nyaa torrent(s)")
 
     fallback_metas = [m for i, r in enumerate(releases) if i not in from_ab for m in r["nyaa"]]
     nyaa_torrents, nyaa_failed = (

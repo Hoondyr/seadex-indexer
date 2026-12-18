@@ -199,6 +199,7 @@ async def _fetch_entry(
     """Find one SeaDex entry's AB torrents. Returns (torrents, failed torrent IDs)."""
     titles, ok = await anilist.fetch_titles(al_id)
     if not ok:
+        logger.warning(f"[AB] AniList titles unavailable for anilist={al_id} - {len(metas)} lookups failed")
         return [], {m["abTorrentId"] for m in metas}
 
     wanted: dict[int, list[dict]] = {}

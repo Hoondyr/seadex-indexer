@@ -267,6 +267,18 @@ def test_titles_lookup_failed(mock_http, monkeypatch, ab_on):
     assert requests == []
 
 
+
+def test_titles_failure_logged_as_ab(mock_http, monkeypatch, ab_on, caplog):
+    async def failing_titles(anilist_id):
+        return [], False
+
+    monkeypatch.setattr(anilist, "fetch_titles", failing_titles)
+    responder(mock_http, SAMPLE)
+    caplog.set_level(logging.WARNING, logger="app.ab")
+    run([META])
+    assert any(r.getMessage().startswith("[AB] AniList titles unavailable") for r in caplog.records)
+
+
 def test_one_search_serves_several_torrents(mock_http, ab_on):
     requests = responder(mock_http, SAMPLE)
     torrents, failed = run([META, {**META, "abTorrentId": 1105146, "best": False}])
