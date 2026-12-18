@@ -27,17 +27,16 @@ _PASSKEY_LENGTHS = (32, 48, 56)
 _pacer_lock = asyncio.Lock()
 _last_start = 0.0
 
-_PASSKEY_RE = re.compile(r"torrent_pass=[^&\s\"]+")
-
-
 class _PasskeyFilter(logging.Filter):
-    """Mask the passkey in request URLs that httpx logs."""
+    """Mask the passkey wherever it appears in what httpx logs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        if "torrent_pass=" in message:
-            record.msg = _PASSKEY_RE.sub("torrent_pass=***", message)
-            record.args = ()
+        passkey = settings.ab_passkey
+        if passkey:
+            message = record.getMessage()
+            if passkey in message:
+                record.msg = message.replace(passkey, "***")
+                record.args = ()
         return True
 
 
@@ -137,14 +136,17 @@ async def _request(client: httpx.AsyncClient, title: str, page: int, deadline: f
     """One paced search request. Returns the response dict, None on failure, or _DEADLINE."""
     global _last_start
     loop = asyncio.get_running_loop()
-    async with _pacer_lock:
+    async with _pacer_lock:  # held for the whole request: one in flight
         wait = max(0.0, _last_start + AB_REQUEST_INTERVAL - loop.time())
         if loop.time() + wait >= deadline:
             return _DEADLINE
         if wait:
             await asyncio.sleep(wait)
         _last_start = loop.time()
+        return await _send(client, title, page)
 
+
+async def _send(client: httpx.AsyncClient, title: str, page: int) -> Optional[dict]:
     params = {
         "username": settings.ab_username,
         "torrent_pass": settings.ab_passkey,
@@ -162,13 +164,20 @@ async def _request(client: httpx.AsyncClient, title: str, page: int, deadline: f
     except Exception as e:
         logger.warning(f"AB search failed for {title!r} page {page}: {type(e).__name__}")
         return None
-    if not isinstance(data, dict) or data.get("error"):
+    if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("Groups") or [], list):
         logger.warning(f"AB search for {title!r} returned an error response")
         return None
     return data
 
 
 _DEADLINE = object()
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
 
 
 async def _search(client: httpx.AsyncClient, title: str, page: int, deadline: float) -> Optional[dict]:
@@ -203,10 +212,12 @@ async def _fetch_entry(
                 return found, sum(len(m) for m in wanted.values())
 
             for group in data.get("Groups") or []:
-                group_metas = wanted.pop(int(group.get("ID") or -1), None)
+                if not isinstance(group, dict):
+                    continue
+                group_metas = wanted.pop(_as_int(group.get("ID")), None)
                 if not group_metas:
                     continue
-                by_id = {int(t.get("ID") or -1): t for t in group.get("Torrents") or []}
+                by_id = {_as_int(t.get("ID")): t for t in group.get("Torrents") or [] if isinstance(t, dict)}
                 for meta in group_metas:
                     torrent = by_id.get(meta["abTorrentId"])
                     if torrent is None:
@@ -214,7 +225,7 @@ async def _fetch_entry(
                         continue
                     found.append(_to_torrent(group, torrent, meta))
 
-            max_pages = (data.get("Pagination") or {}).get("Max") or 1
+            max_pages = _as_int((data.get("Pagination") or {}).get("Max")) or 1
             if not wanted or page >= max_pages:
                 break
         if not wanted:

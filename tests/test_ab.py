@@ -301,3 +301,40 @@ def test_passkey_never_logged(mock_http, caplog, ab_on):
     assert run([META]) == ([], 1)
     assert PASSKEY not in caplog.text
     assert "=***" in caplog.text
+
+
+def test_one_request_in_flight(mock_http, ab_on):
+    in_flight, peak = [0], [0]
+
+    async def handler(request):
+        in_flight[0] += 1
+        peak[0] = max(peak[0], in_flight[0])
+        await asyncio.sleep(0.02)
+        in_flight[0] -= 1
+        return httpx.Response(200, json=SAMPLE)
+
+    mock_http(handler)
+
+    async def both():
+        return await asyncio.gather(ab.fetch_all_torrents([META]), ab.fetch_all_torrents([{**META, "alID": 1}]))
+
+    asyncio.run(both())
+    assert peak[0] == 1
+
+
+@pytest.mark.parametrize("body", [
+    {"Groups": {"86576": {}}, "Pagination": {"Max": 1.0}},
+    {"Groups": [{"ID": "abc", "Torrents": []}, "junk"], "Pagination": {"Max": 1.0}},
+    {"Groups": [{"ID": 86576, "Torrents": [{"ID": None}]}], "Pagination": None},
+])
+def test_odd_response_shapes_do_not_crash(mock_http, ab_on, body):
+    responder(mock_http, body)
+    torrents, failed = run([META])
+    assert torrents == []
+
+
+def test_passkey_masked_anywhere_in_httpx_logs(caplog, ab_on):
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    logging.getLogger("httpx").info("redirect to %s", f"https://example.invalid/torrent/1/download/{PASSKEY}")
+    assert PASSKEY not in caplog.text
+    assert "/download/***" in caplog.text
