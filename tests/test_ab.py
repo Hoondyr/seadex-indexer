@@ -376,3 +376,22 @@ def test_lookup_deadline_marks_rest_failed(mock_http, monkeypatch, ab_on):
 
 def test_deadline_is_30():
     assert ab.AB_DEADLINE == 30
+
+
+def test_lookup_retries_not_found_under_other_entries(mock_http, monkeypatch, ab_on):
+    searched = []
+
+    async def titles(anilist_id):
+        return [f"title-{anilist_id}"], True
+
+    monkeypatch.setattr(anilist, "fetch_titles", titles)
+
+    def handler(request):
+        searched.append(request.url.params["searchstr"])
+        return httpx.Response(200, json=SAMPLE if request.url.params["searchstr"] == "title-2" else EMPTY)
+
+    mock_http(handler)
+    torrents, failed = asyncio.run(ab.lookup([{**META, "alID": 1, "altAlIDs": [2]}]))
+    assert [t["abTorrentId"] for t in torrents] == [1167293]
+    assert failed == set()
+    assert searched == ["title-1", "title-2"]

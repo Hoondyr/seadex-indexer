@@ -181,3 +181,11 @@ def test_group_releases_per_entry():
 
 def test_group_releases_drops_other_trackers():
     assert seadex.group_releases([entry(1, {"tracker": "Other", "url": "x", "releaseGroup": "PMR"})]) == []
+
+
+def test_group_releases_merges_release_shared_by_entries():
+    shared = [rec("Nyaa", 1), rec("AB", 2)]
+    releases = seadex.group_releases([entry(20474, *shared), entry(20799, *shared)])
+    assert [ids(r) for r in releases] == [(["1"], [2])]
+    assert releases[0]["ab"][0]["alID"] == 20474
+    assert releases[0]["ab"][0]["altAlIDs"] == [20799]

@@ -339,3 +339,15 @@ def test_info_logs_each_release_source(ab_enabled, pipeline, caplog):
     assert any(l.startswith("[AB] release B") for l in lines)
     assert any(l.startswith("[Nyaa] release A") and "no AB copy" in l for l in lines)
     assert any(l.startswith("[AB->Nyaa] release C") and "AB lookup failed" in l for l in lines)
+
+
+def test_release_listed_in_two_entries_is_served_once(ab_enabled, pipeline):
+    # One SeaDex release listed under two AniList entries (e.g. a show split into two cours)
+    shared = [rec("Nyaa", 1), rec("AB", 2)]
+    pipeline.update(entries=[
+        {"alID": 20474, "expand": {"trs": list(shared)}},
+        {"alID": 20799, "expand": {"trs": list(shared)}},
+    ], ab_found={2})
+    xml, ttl = search()
+    assert links(xml) == ["2"]
+    assert pipeline["ab_calls"] == [[2]]
