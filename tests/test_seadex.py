@@ -129,3 +129,55 @@ def test_extract_ab_torrents_skips_other_trackers():
         {"abGroupId": 6, "abTorrentId": 5, "alID": 154587, "best": False,
          "tags": [], "releaseGroup": "", "features": 0},
     ]
+
+
+# ── Release pairing (AB first, Nyaa fallback) ─────────────────────────────────
+
+def rec(tracker, id, group="PMR", best=True, dual=False):
+    url = f"https://nyaa.si/view/{id}" if tracker == "Nyaa" else f"/torrents.php?id=10&torrentid={id}"
+    return {"tracker": tracker, "url": url, "releaseGroup": group, "isBest": best, "dualAudio": dual}
+
+
+def entry(al_id, *records):
+    return {"alID": al_id, "expand": {"trs": list(records)}}
+
+
+def ids(release):
+    return [m["nyaaId"] for m in release["nyaa"]], [m["abTorrentId"] for m in release["ab"]]
+
+
+def test_group_releases_pairs_nyaa_and_ab():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1, dual=True), rec("AB", 2, dual=True))])
+    assert [ids(r) for r in releases] == [(["1"], [2])]
+
+
+def test_group_releases_pairs_case_insensitively():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1, group="PMR"), rec("AB", 2, group=" pmr "))])
+    assert [ids(r) for r in releases] == [(["1"], [2])]
+
+
+def test_group_releases_keeps_best_alt_and_dual_audio_apart():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1, best=True), rec("AB", 2, best=False))])
+    assert [ids(r) for r in releases] == [(["1"], []), ([], [2])]
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1, dual=True), rec("AB", 2, dual=False))])
+    assert [ids(r) for r in releases] == [(["1"], []), ([], [2])]
+
+
+def test_group_releases_split_ab_copy():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1), rec("AB", 2), rec("AB", 3))])
+    assert [ids(r) for r in releases] == [(["1"], [2, 3])]
+
+
+def test_group_releases_empty_group_never_pairs():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1, group=""), rec("AB", 2, group=""))])
+    assert [ids(r) for r in releases] == [(["1"], []), ([], [2])]
+
+
+def test_group_releases_per_entry():
+    releases = seadex.group_releases([entry(1, rec("Nyaa", 1)), entry(2, rec("AB", 2)), {"alID": 3}])
+    assert [ids(r) for r in releases] == [(["1"], []), ([], [2])]
+    assert releases[1]["ab"][0]["alID"] == 2
+
+
+def test_group_releases_drops_other_trackers():
+    assert seadex.group_releases([entry(1, {"tracker": "Other", "url": "x", "releaseGroup": "PMR"})]) == []

@@ -149,3 +149,27 @@ def extract_ab_torrents(entries: list[dict]) -> list[dict]:
 
     logger.debug(f"Extracted {len(torrents)} AB torrents ({skipped} non-AB skipped)")
     return torrents
+
+
+def group_releases(entries: list[dict]) -> list[dict]:
+    """
+    Pair each entry's Nyaa and AB records into releases, the way SeaDex shows
+    one card per release: same release group (case-insensitive), best flag and
+    dual-audio flag. Records without a release group never pair.
+    Returns [{"nyaa": [...], "ab": [...]}] in SeaDex order, with the lists as
+    extract_nyaa_torrents / extract_ab_torrents return them.
+    """
+    releases = []
+    for entry in entries:
+        buckets: dict[object, list[dict]] = {}
+        for index, record in enumerate(entry.get("expand", {}).get("trs", []) or []):
+            group = (record.get("releaseGroup") or "").strip().lower()
+            key = (group, record.get("isBest") is True, record.get("dualAudio") is True) if group else index
+            buckets.setdefault(key, []).append(record)
+
+        for records in buckets.values():
+            bucket_entry = [{"alID": entry.get("alID"), "expand": {"trs": records}}]
+            release = {"nyaa": extract_nyaa_torrents(bucket_entry), "ab": extract_ab_torrents(bucket_entry)}
+            if release["nyaa"] or release["ab"]:
+                releases.append(release)
+    return releases
