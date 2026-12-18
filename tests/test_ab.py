@@ -442,3 +442,38 @@ def test_titles_failure_of_one_entry_does_not_fail_torrents_found_elsewhere(mock
     responder(mock_http, {**SAMPLE, "Groups": SAMPLE["Groups"] + [EGYPT_GROUP]})
     torrents, failed = asyncio.run(ab.lookup([META, EGYPT_META]))
     assert len(torrents) == 2 and failed == set()
+
+
+@pytest.mark.parametrize("title, base", [
+    ("Kusuriya no Hitorigoto 2nd Season", "Kusuriya no Hitorigoto"),
+    ("The Apothecary Diaries Season 2", "The Apothecary Diaries"),
+    ("Some Show: Season 3", "Some Show"),
+    ("Some Show 2nd Season Part 2", "Some Show"),
+    ("Some Show 3rd Cour", "Some Show"),
+    ("Sousou no Frieren", "Sousou no Frieren"),
+    ("Season 2", "Season 2"),
+])
+def test_season_stripped_title(title, base):
+    assert ab._strip_season(title) == base
+
+
+def test_season_titles_fall_back_to_series_title(mock_http, monkeypatch, ab_on):
+    # AB names every season's group after the series ("The Apothecary Diaries"),
+    # so the season-suffixed AniList titles match nothing
+    titles = ["Kusuriya no Hitorigoto 2nd Season", "The Apothecary Diaries Season 2",
+              "Die Tagebücher der Apothekerin Season 2", "Diários de uma Apotecária 2ª Temporada"]
+
+    async def season_titles(anilist_id):
+        return list(titles), True
+
+    monkeypatch.setattr(anilist, "fetch_titles", season_titles)
+    searched = []
+
+    def handler(request):
+        searched.append(request.url.params["searchstr"])
+        return httpx.Response(200, json=SAMPLE if searched[-1] == "Kusuriya no Hitorigoto" else EMPTY)
+
+    mock_http(handler)
+    torrents, failed = run([META])
+    assert (len(torrents), failed) == (1, 0)
+    assert searched == titles[:2] + ["Kusuriya no Hitorigoto"]

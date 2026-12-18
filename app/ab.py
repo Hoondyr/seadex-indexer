@@ -22,6 +22,12 @@ AB_MAX_TITLES = 4           # titles tried per SeaDex entry
 AB_MAX_PAGES = 2            # result pages read per title
 AB_DEADLINE = 30            # seconds one lookup call may spend
 _PASSKEY_LENGTHS = (32, 48, 56)
+# A trailing season / part / cour marker: AB often names every season's group
+# after the series alone, so season-suffixed titles find nothing
+_SEASON_SUFFIX_RE = re.compile(
+    r"[\s:\-]+(?:\d+(?:st|nd|rd|th)\s+(?:season|part|cour)|(?:season|part|cour)\s+\d+)\s*$",
+    re.IGNORECASE,
+)
 
 # One request at a time across all searches
 _pacer_lock = asyncio.Lock()
@@ -51,6 +57,24 @@ _PROPERTY_SPLIT_RE = re.compile(r" \| | / ")
 _DROPPED_PROPERTIES = {"freeleech", "free"}
 _GROUP_PROPERTY_PREFIXES = ("softsubs", "hardsubs", "raw", "translated")
 _PAREN_RE = re.compile(r"\(([^)]*)\)")
+
+
+def _strip_season(title: str) -> str:
+    """The title with any trailing season, part or cour markers removed."""
+    while True:
+        base = _SEASON_SUFFIX_RE.sub("", title)
+        if base == title or not base:
+            return title
+        title = base
+
+
+def _search_titles(titles: list[str]) -> list[str]:
+    """AniList's romaji and English titles, then the same with the season stripped, then synonyms."""
+    result: list[str] = []
+    for title in titles[:2] + [_strip_season(t) for t in titles[:2]] + titles[2:]:
+        if title.lower() not in (r.lower() for r in result):
+            result.append(title)
+    return result
 
 
 def _parse_properties(prop: str) -> list[str]:
@@ -255,7 +279,7 @@ async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
                 titles_failed.add(al_id)
                 continue
             aborted = False
-            for title in titles[:AB_MAX_TITLES]:
+            for title in _search_titles(titles)[:AB_MAX_TITLES]:
                 if title.lower() in searched:
                     continue
                 searched.add(title.lower())
