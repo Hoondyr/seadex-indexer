@@ -4,7 +4,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app import anilist, cache, main, mapping, nyaa, seadex, torznab
+from app import ab, anilist, cache, main, mapping, nyaa, seadex, torznab
 from app.config import settings
 
 # Not used as a context manager, so the lifespan (AniBridge download) never runs
@@ -180,3 +180,119 @@ def test_health(monkeypatch, loaded, status):
     resp = client.get("/health")
     assert resp.status_code == status
     assert resp.json()["mappings_loaded"] is loaded
+
+
+# ── AB endpoints ───────────────────────────────────────────────────────────────
+
+ENTRY_AB = {
+    "alID": 154587,
+    "expand": {"trs": [
+        {"tracker": "AB", "url": "/torrents.php?id=10&torrentid=1", "isBest": True},
+        {"tracker": "AB", "url": "/torrents.php?id=10&torrentid=2", "isBest": False},
+    ]},
+}
+ENTRY_NYAA_ONLY = {
+    "alID": 154587,
+    "expand": {"trs": [{"tracker": "Nyaa", "url": "https://nyaa.si/view/1", "isBest": True}]},
+}
+
+
+@pytest.fixture
+def ab_enabled(monkeypatch):
+    monkeypatch.setattr(settings, "ab_username", "someone")
+    monkeypatch.setattr(settings, "ab_passkey", "k" * 32)
+
+
+@pytest.fixture
+def fake_ab_search(monkeypatch):
+    """Like fake_search, but records the source too."""
+    calls = []
+
+    async def fake(anilist_ids, mode, season=None, year=None, id_attrs=None, source="nyaa"):
+        calls.append({"anilist_ids": anilist_ids, "mode": mode, "source": source})
+        return "<rss><channel><item/></channel></rss>", 7200
+
+    monkeypatch.setattr(main, "_search_and_build", fake)
+    return calls
+
+
+@pytest.mark.parametrize("entries, ab_ok, ab_failed, expected_ttl, kind", [
+    (None, 0, 0, None, "error"),                     # SeaDex request failed
+    ([], 0, 0, "negative", "empty"),                 # no SeaDex entry
+    ([ENTRY_NYAA_ONLY], 0, 0, "negative", "empty"),  # entry has no AB torrents
+    ([ENTRY_AB], 0, 2, None, "error"),               # every AB lookup failed
+    ([ENTRY_AB], 0, 0, "negative", "empty"),         # none found on AB
+    ([ENTRY_AB], 1, 1, "partial", "items"),          # some AB lookups failed
+    ([ENTRY_AB], 2, 0, "result", "items"),           # full result
+])
+def test_ab_search_outcomes(monkeypatch, make_torrent, entries, ab_ok, ab_failed, expected_ttl, kind):
+    async def fake_query(ids):
+        return entries
+
+    async def fake_fetch(metas):
+        return [make_torrent(nyaaId=str(i), minimumRatio="1") for i in range(ab_ok)], ab_failed
+
+    async def nyaa_must_not_run(metas):
+        raise AssertionError("Nyaa fetched for an AB search")
+
+    monkeypatch.setattr(seadex, "query_seadex", fake_query)
+    monkeypatch.setattr(ab, "fetch_all_torrents", fake_fetch)
+    monkeypatch.setattr(nyaa, "fetch_all_torrents", nyaa_must_not_run)
+
+    xml, ttl = asyncio.run(main._search_and_build([154587], "sonarr", 1, id_attrs={"tvdbid": "424536"}, source="ab"))
+
+    assert ttl == {
+        None: None,
+        "negative": settings.negative_cache_ttl,
+        "partial": main.PARTIAL_CACHE_TTL,
+        "result": settings.result_cache_ttl,
+    }[expected_ttl]
+    if kind == "error":
+        assert "<error " in xml
+    elif kind == "empty":
+        assert xml == torznab.empty_xml("sonarr")
+    else:
+        assert xml.count("<item>") == ab_ok
+        assert 'name="minimumratio"' in xml
+
+
+@pytest.mark.parametrize("mode", ["sonarr", "radarr"])
+def test_ab_unconfigured_errors(mode, fake_ab_search):
+    caps = client.get(f"/{mode}/ab/api", params={"t": "caps"})
+    assert f"SeaDex AB {mode.capitalize()}" in caps.text
+    for params in ({"t": "search", "q": ""}, {"t": "tvsearch", "tvdbid": 424536, "season": 1, "tmdbid": 128}):
+        resp = client.get(f"/{mode}/ab/api", params=params)
+        assert "<error " in resp.text
+        assert "AB credentials not configured" in resp.text
+    assert fake_ab_search == []
+
+
+@pytest.mark.parametrize("mode", ["sonarr", "radarr"])
+def test_ab_ping(mode, ab_enabled, fake_ab_search):
+    resp = client.get(f"/{mode}/ab/api", params={"t": "search", "q": ""})
+    assert resp.text.count("<item>") == 1
+    assert "https://seadex.moe/ab/1" in resp.text
+    assert fake_ab_search == []
+
+
+def test_ab_sonarr_cache_key_separate(monkeypatch, ab_enabled, fake_ab_search):
+    monkeypatch.setattr(mapping, "lookup_tvdb", lambda tvdb, season: [154587])
+    params = {"t": "tvsearch", "tvdbid": 424536, "season": 1}
+    client.get("/sonarr/api", params=params)
+    client.get("/sonarr/ab/api", params=params)
+    client.get("/sonarr/ab/api", params=params)  # cache hit
+    assert [c["source"] for c in fake_ab_search] == ["nyaa", "ab"]
+    assert "seadex:result:sonarr:al:154587:s1:tvdb424536" in cache._cache
+    assert "seadex:result:sonarr-ab:al:154587:s1:tvdb424536" in cache._cache
+
+
+def test_ab_radarr_cache_key_separate(monkeypatch, ab_enabled, fake_ab_search):
+    monkeypatch.setattr(mapping, "lookup_tmdb_movie", lambda tmdb: [164])
+
+    async def fake_year(anilist_id):
+        return 1997, True
+
+    monkeypatch.setattr(anilist, "fetch_year", fake_year)
+    client.get("/radarr/ab/api", params={"t": "movie", "tmdbid": 128})
+    assert [c["source"] for c in fake_ab_search] == ["ab"]
+    assert "seadex:result:radarr-ab:al:164:tmdb128:imdb" in cache._cache

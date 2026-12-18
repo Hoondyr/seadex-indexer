@@ -45,6 +45,8 @@ Huge thanks to the people maintaining **[SeaDex](https://seadex.moe)** so it's e
 | `NYAA_BATCH_INTERVAL` | `1.0` | Minimum gap between Nyaa request starts (seconds) |
 | `NYAA_CONCURRENCY` | `2` | Max simultaneous Nyaa fetches - request rate never exceeds `1 / NYAA_BATCH_INTERVAL` regardless of this value |
 | `LOG_LEVEL` | `INFO` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `AB_USERNAME` | | Optional - AB username, enables the AB indexers |
+| `AB_PASSKEY` | | Optional - AB passkey |
 
 </details>
 
@@ -57,6 +59,10 @@ Add two separate indexers - one for Sonarr, one for Radarr:
 3. For Sonarr: URL = `http://your-host-here:3232/sonarr`
 4. For Radarr: URL = `http://your-host-here:3232/radarr`
 5. Click **Test** and **Save**
+
+### AB (optional)
+
+Set `AB_USERNAME` and `AB_PASSKEY`, then add two more Generic Torznab indexers the same way, with URL `http://your-host-here:3232/sonarr/ab` and `http://your-host-here:3232/radarr/ab`. They serve SeaDex's AB releases; seeding requirements are sent with each result.
 
 ## Sonarr / Radarr Custom Formats
 

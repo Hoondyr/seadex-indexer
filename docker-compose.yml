@@ -16,3 +16,5 @@ services:
       # - NYAA_BATCH_INTERVAL=1.0      # seconds between Nyaa requests
       # - NYAA_CONCURRENCY=2           # max simultaneous Nyaa fetches
       # - LOG_LEVEL=INFO
+      # - AB_USERNAME=           # optional, enables the /ab/ indexers
+      # - AB_PASSKEY=
