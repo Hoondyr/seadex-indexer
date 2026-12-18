@@ -210,9 +210,11 @@ async def _build_ab_first(
     torrents: list[dict] = []
     for index, release in enumerate(releases):
         if index in from_ab:
-            torrents.extend(from_ab[index])
+            torrents.extend({**t, "sourceTag": "AB"} for t in from_ab[index])
         else:
-            torrents.extend(by_nyaa_id[m["nyaaId"]] for m in release["nyaa"] if m["nyaaId"] in by_nyaa_id)
+            torrents.extend(
+                {**by_nyaa_id[m["nyaaId"]], "sourceTag": "Nyaa"} for m in release["nyaa"] if m["nyaaId"] in by_nyaa_id
+            )
 
     ab_served = sum(len(t) for t in from_ab.values())
     nyaa_served = len(torrents) - ab_served

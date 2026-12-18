@@ -298,8 +298,9 @@ def test_no_ab_records_skips_ab(monkeypatch, ab_enabled, pipeline):
     pipeline.update(entries=[entry(rec("Nyaa", 1), rec("Nyaa", 2, best=False))])
     xml_on, ttl_on = search()
     assert pipeline["ab_calls"] == []
+    assert titles(xml_on) and all(t.endswith(" [Nyaa]") for t in titles(xml_on))
     monkeypatch.setattr(settings, "ab_passkey", "")
-    assert search() == (xml_on, ttl_on)
+    assert search() == (xml_on.replace(" [Nyaa]", ""), ttl_on)
 
 
 def test_ab_disabled_never_calls_ab(pipeline):
@@ -371,3 +372,19 @@ def test_ab_off_dedupe_keeps_first_order(pipeline):
     ])
     assert pipeline and links(search()[0]) == ["1.torrent", "2.torrent"]
     assert pipeline["nyaa_calls"] == [["1", "2"]]
+
+
+
+def titles(xml):
+    return re.findall(r"<title><!\[CDATA\[(.*?)\]\]></title>", xml)
+
+
+def test_ab_first_results_name_their_source(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1, group="A"), rec("AB", 2, group="B"))], ab_found={2})
+    assert [t.rsplit(" ", 1)[-1] for t in titles(search()[0])] == ["[Nyaa]", "[AB]"]
+
+
+def test_ab_off_titles_have_no_source_tag(pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1))])
+    [title] = titles(search()[0])
+    assert title.endswith("[SeaDexBest]")

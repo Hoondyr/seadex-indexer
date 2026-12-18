@@ -193,49 +193,25 @@ async def _search(client: httpx.AsyncClient, title: str, page: int, deadline: fl
     return None
 
 
-async def _fetch_entry(
-    client: httpx.AsyncClient, al_id: int, metas: list[dict], deadline: float,
-) -> tuple[list[dict], set[int]]:
-    """Find one SeaDex entry's AB torrents. Returns (torrents, failed torrent IDs)."""
-    titles, ok = await anilist.fetch_titles(al_id)
-    if not ok:
-        logger.warning(f"[AB] AniList titles unavailable for anilist={al_id} - {len(metas)} lookups failed")
-        return [], {m["abTorrentId"] for m in metas}
-
-    wanted: dict[int, list[dict]] = {}
-    for meta in metas:
-        wanted.setdefault(meta["abGroupId"], []).append(meta)
-
+def _match(data: dict, wanted: dict[int, dict]) -> list[dict]:
+    """Pull every wanted torrent out of one search response (removing it from wanted)."""
     found: list[dict] = []
-    for title in titles[:AB_MAX_TITLES]:
-        for page in range(1, AB_MAX_PAGES + 1):
-            data = await _search(client, title, page, deadline)
-            if data is None:
-                return found, {m["abTorrentId"] for ms in wanted.values() for m in ms}
-
-            for group in data.get("Groups") or []:
-                if not isinstance(group, dict):
-                    continue
-                group_metas = wanted.pop(_as_int(group.get("ID")), None)
-                if not group_metas:
-                    continue
-                by_id = {_as_int(t.get("ID")): t for t in group.get("Torrents") or [] if isinstance(t, dict)}
-                for meta in group_metas:
-                    torrent = by_id.get(meta["abTorrentId"])
-                    if torrent is None:
-                        logger.info(f"[AB] torrent {meta['abTorrentId']} not in its group - skipping")
-                        continue
-                    found.append(_to_torrent(group, torrent, meta))
-
-            max_pages = _as_int((data.get("Pagination") or {}).get("Max")) or 1
-            if not wanted or page >= max_pages:
-                break
-        if not wanted:
-            break
-
-    if wanted:
-        logger.info(f"[AB] {sum(len(m) for m in wanted.values())} torrents for anilist={al_id} not found")
-    return found, set()
+    for group in data.get("Groups") or []:
+        if not isinstance(group, dict):
+            continue
+        group_id = _as_int(group.get("ID"))
+        group_metas = [m for m in wanted.values() if m["abGroupId"] == group_id]
+        if not group_metas:
+            continue
+        by_id = {_as_int(t.get("ID")): t for t in group.get("Torrents") or [] if isinstance(t, dict)}
+        for meta in group_metas:
+            del wanted[meta["abTorrentId"]]
+            torrent = by_id.get(meta["abTorrentId"])
+            if torrent is None:
+                logger.info(f"[AB] torrent {meta['abTorrentId']} not in its group - skipping")
+                continue
+            found.append(_to_torrent(group, torrent, meta))
+    return found
 
 
 async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
@@ -246,39 +222,67 @@ async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
 
 async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
     """
-    Look up SeaDex's AB torrents, searching by each entry's AniList titles.
+    Look up SeaDex's AB torrents, searching by the AniList titles of every
+    entry in the search (each torrent's own entry first) until all are found.
+    Every response is matched against all torrents still wanted, so a search
+    with one entry's titles can find another entry's torrents.
     Requests are paced globally and the whole call is bounded by AB_DEADLINE.
     Returns (torrents found, abTorrentIds whose lookup failed); anything in
     neither is not on AB.
     """
     deadline = asyncio.get_running_loop().time() + AB_DEADLINE
-    by_entry: dict[int, list[dict]] = {}
+    wanted: dict[int, dict] = {}
+    order: list[int] = []
     for meta in metas:
-        by_entry.setdefault(meta["alID"], []).append(meta)
+        wanted.setdefault(meta["abTorrentId"], meta)
+        for al_id in [meta["alID"], *meta.get("altAlIDs", [])]:
+            if al_id not in order:
+                order.append(al_id)
+    total = len(wanted)
 
     results: list[dict] = []
     failed: set[int] = set()
+    titles_failed: set[int] = set()
+    searched: set[str] = set()
     async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
-        for al_id, entry_metas in by_entry.items():
-            found, entry_failed = await _fetch_entry(client, al_id, entry_metas, deadline)
-            results.extend(found)
-            failed |= entry_failed
+        for al_id in order:
+            if not wanted:
+                break
+            titles, ok = await anilist.fetch_titles(al_id)
+            if not ok:
+                own = sum(1 for m in wanted.values() if m["alID"] == al_id)
+                logger.warning(f"[AB] AniList titles unavailable for anilist={al_id} - {own} lookups failed")
+                titles_failed.add(al_id)
+                continue
+            aborted = False
+            for title in titles[:AB_MAX_TITLES]:
+                if title.lower() in searched:
+                    continue
+                searched.add(title.lower())
+                for page in range(1, AB_MAX_PAGES + 1):
+                    data = await _search(client, title, page, deadline)
+                    if data is None:
+                        aborted = True
+                        break
+                    results.extend(_match(data, wanted))
+                    max_pages = _as_int((data.get("Pagination") or {}).get("Max")) or 1
+                    if not wanted or page >= max_pages:
+                        break
+                if aborted or not wanted:
+                    break
+            if aborted:
+                failed |= set(wanted)
+                wanted.clear()
+                break
 
-        # Torrents SeaDex also lists under other entries get a second chance
-        # with those entries' titles (AB may file a batch under either name)
-        done = {t["abTorrentId"] for t in results} | failed
-        retry: dict[int, list[dict]] = {}
-        for meta in metas:
-            alt = [a for a in meta.get("altAlIDs", []) if a != meta["alID"]]
-            if meta["abTorrentId"] not in done and alt:
-                retry.setdefault(alt[0], []).append({**meta, "alID": alt[0], "altAlIDs": alt[1:]})
-        for al_id, entry_metas in retry.items():
-            logger.info(f"[AB] retrying {len(entry_metas)} torrents with titles of anilist={al_id}")
-            found, entry_failed = await _fetch_entry(client, al_id, entry_metas, deadline)
-            results.extend(found)
-            failed |= entry_failed
+    for torrent_id, meta in wanted.items():
+        if meta["alID"] in titles_failed:
+            failed.add(torrent_id)
+    not_found = len(wanted) - len(failed & set(wanted))
+    if not_found:
+        logger.info(f"[AB] {not_found} torrents not found")
 
-    summary = f"[AB] found {len(results)}/{len(metas)} torrents"
+    summary = f"[AB] found {len(results)}/{total} torrents"
     if failed:
         summary += f" ({len(failed)} failed)"
     logger.info(summary)

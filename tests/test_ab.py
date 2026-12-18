@@ -301,8 +301,8 @@ def test_pacer_gap(mock_http, monkeypatch, ab_on):
         return httpx.Response(200, json=SAMPLE)
 
     mock_http(handler)
-    run([META, {**META, "alID": 1}])
-    assert len(starts) == 2
+    run([META, {**META, "alID": 1, "abGroupId": 999, "abTorrentId": 5}])  # second one is never found
+    assert len(starts) >= 2
     assert starts[1] - starts[0] >= 0.05
 
 
@@ -395,3 +395,50 @@ def test_lookup_retries_not_found_under_other_entries(mock_http, monkeypatch, ab
     assert [t["abTorrentId"] for t in torrents] == [1167293]
     assert failed == set()
     assert searched == ["title-1", "title-2"]
+
+
+
+EGYPT_GROUP = {**TV_GROUP, "ID": 23163, "SeriesName": "Frieren: Beyond Journey&#39;s End Season 2",
+               "Torrents": [{**PMR, "ID": 983772}]}
+EGYPT_META = {**META, "alID": 2, "abGroupId": 23163, "abTorrentId": 983772}
+
+
+def test_one_search_serves_every_entry(mock_http, monkeypatch, ab_on):
+    async def titles(anilist_id):
+        return [f"title-{anilist_id}"], True
+
+    monkeypatch.setattr(anilist, "fetch_titles", titles)
+    requests = responder(mock_http, {**SAMPLE, "Groups": SAMPLE["Groups"] + [EGYPT_GROUP]})
+    torrents, failed = asyncio.run(ab.lookup([META, EGYPT_META]))
+    assert sorted(t["abTorrentId"] for t in torrents) == [983772, 1167293]
+    assert failed == set()
+    assert [r.url.params["searchstr"] for r in requests] == ["title-154587"]
+
+
+def test_other_entries_titles_tried_without_shared_torrents(mock_http, monkeypatch, ab_on):
+    async def titles(anilist_id):
+        return [f"title-{anilist_id}"], True
+
+    monkeypatch.setattr(anilist, "fetch_titles", titles)
+    searched = []
+
+    def handler(request):
+        searched.append(request.url.params["searchstr"])
+        if request.url.params["searchstr"] == "title-2":
+            return httpx.Response(200, json={**SAMPLE, "Groups": SAMPLE["Groups"] + [EGYPT_GROUP]})
+        return httpx.Response(200, json=EMPTY)
+
+    mock_http(handler)
+    torrents, failed = asyncio.run(ab.lookup([META, EGYPT_META]))
+    assert sorted(t["abTorrentId"] for t in torrents) == [983772, 1167293]
+    assert searched == ["title-154587", "title-2"]
+
+
+def test_titles_failure_of_one_entry_does_not_fail_torrents_found_elsewhere(mock_http, monkeypatch, ab_on):
+    async def titles(anilist_id):
+        return ([f"title-{anilist_id}"], True) if anilist_id == 154587 else ([], False)
+
+    monkeypatch.setattr(anilist, "fetch_titles", titles)
+    responder(mock_http, {**SAMPLE, "Groups": SAMPLE["Groups"] + [EGYPT_GROUP]})
+    torrents, failed = asyncio.run(ab.lookup([META, EGYPT_META]))
+    assert len(torrents) == 2 and failed == set()

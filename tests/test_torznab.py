@@ -162,3 +162,13 @@ def test_nyaa_item_unchanged(make_torrent):
     assert attrs["uploadvolumefactor"] == "1"
     assert "minimumratio" not in attrs
     assert "minimumseedtime" not in attrs
+
+
+
+def test_source_tag_goes_last(make_torrent):
+    t = make_torrent(tags=["Deband Required"], sourceTag="AB")
+    assert only_title(torznab.build_results_xml([t], "sonarr", 1)).endswith("[SeaDexBest] [Deband Required] [AB]")
+
+
+def test_no_source_tag_by_default(make_torrent):
+    assert only_title(torznab.build_results_xml([make_torrent()], "sonarr", 1)).endswith("[SeaDexBest]")

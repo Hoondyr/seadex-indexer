@@ -148,6 +148,8 @@ def _build_item(t: dict, mode: str, season: Optional[int] = None, year: Optional
     full_title = f"{title} {seadex_tag}"
     if tag_str:
         full_title += f" {tag_str}"
+    if t.get("sourceTag"):
+        full_title += f" [{t['sourceTag']}]"
 
     hash_attr = (
         f'\n      <torznab:attr name="infohash" value="{t["hash"]}"/>'
