@@ -128,7 +128,11 @@ async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[
     if ab.is_enabled():
         return await _build_ab_first(entries, anilist_ids, mode, season, year, id_attrs, t0)
 
-    nyaa_metas = seadex.extract_nyaa_torrents(entries)
+    # A batch spanning two AniList entries is listed under both - keep it once
+    nyaa_metas = []
+    for meta in seadex.extract_nyaa_torrents(entries):
+        if all(m["nyaaId"] != meta["nyaaId"] for m in nyaa_metas):
+            nyaa_metas.append(meta)
     if not nyaa_metas:
         logger.info(f"[{mode}] anilist={anilist_ids} - no Nyaa torrents in SeaDex entries, caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl

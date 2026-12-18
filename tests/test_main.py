@@ -351,3 +351,23 @@ def test_release_listed_in_two_entries_is_served_once(ab_enabled, pipeline):
     xml, ttl = search()
     assert links(xml) == ["2"]
     assert pipeline["ab_calls"] == [[2]]
+
+
+def test_ab_off_release_listed_in_two_entries_is_served_once(pipeline):
+    shared = [rec("Nyaa", 1)]
+    pipeline.update(entries=[
+        {"alID": 20474, "expand": {"trs": list(shared)}},
+        {"alID": 20799, "expand": {"trs": list(shared)}},
+    ])
+    xml, ttl = search()
+    assert links(xml) == ["1.torrent"]
+    assert pipeline["nyaa_calls"] == [["1"]]
+
+
+def test_ab_off_dedupe_keeps_first_order(pipeline):
+    pipeline.update(entries=[
+        {"alID": 1, "expand": {"trs": [rec("Nyaa", 1), rec("Nyaa", 2, group="B")]}},
+        {"alID": 2, "expand": {"trs": [rec("Nyaa", 1, best=False)]}},
+    ])
+    assert pipeline and links(search()[0]) == ["1.torrent", "2.torrent"]
+    assert pipeline["nyaa_calls"] == [["1", "2"]]

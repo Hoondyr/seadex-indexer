@@ -68,7 +68,7 @@ Sonarr/Radarr → /sonarr/api or /radarr/api
     → cache set (in-memory)
 ```
 
-With AB enabled, `_search_and_build` hands off to `_build_ab_first`: `seadex.group_releases()` pairs each entry's Nyaa and AB records into releases (same release group case-insensitive, best flag and dual-audio flag; an empty group never pairs; file lists are not compared), `ab.lookup()` checks every AB record, and a release is served from AB only if all its AB parts were found - otherwise its Nyaa torrents are fetched and served. With AB disabled the original Nyaa-only path runs unchanged. Log lines are prefixed `[AB]` / `[Nyaa]`; the per-search summary counts results per source.
+With AB enabled, `_search_and_build` hands off to `_build_ab_first`: `seadex.group_releases()` pairs each entry's Nyaa and AB records into releases (same release group case-insensitive, best flag and dual-audio flag; an empty group never pairs; file lists are not compared); a release SeaDex lists under several AniList entries - e.g. a batch spanning two cours - is merged into one by shared Nyaa/AB torrent ID, and a shared AB torrent not found with the first entry's titles is retried with the other entry's titles (`altAlIDs`), `ab.lookup()` checks every AB record, and a release is served from AB only if all its AB parts were found - otherwise its Nyaa torrents are fetched and served. With AB disabled the original Nyaa-only path runs, with Nyaa torrents listed under several entries kept once. Log lines are prefixed `[AB]` / `[Nyaa]`; the per-search summary counts results per source.
 
 ### Module responsibilities
 

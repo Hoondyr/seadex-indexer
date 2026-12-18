@@ -264,6 +264,20 @@ async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
             results.extend(found)
             failed |= entry_failed
 
+        # Torrents SeaDex also lists under other entries get a second chance
+        # with those entries' titles (AB may file a batch under either name)
+        done = {t["abTorrentId"] for t in results} | failed
+        retry: dict[int, list[dict]] = {}
+        for meta in metas:
+            alt = [a for a in meta.get("altAlIDs", []) if a != meta["alID"]]
+            if meta["abTorrentId"] not in done and alt:
+                retry.setdefault(alt[0], []).append({**meta, "alID": alt[0], "altAlIDs": alt[1:]})
+        for al_id, entry_metas in retry.items():
+            logger.info(f"[AB] retrying {len(entry_metas)} torrents with titles of anilist={al_id}")
+            found, entry_failed = await _fetch_entry(client, al_id, entry_metas, deadline)
+            results.extend(found)
+            failed |= entry_failed
+
     summary = f"[AB] found {len(results)}/{len(metas)} torrents"
     if failed:
         summary += f" ({len(failed)} failed)"

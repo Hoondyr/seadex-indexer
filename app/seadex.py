@@ -171,5 +171,32 @@ def group_releases(entries: list[dict]) -> list[dict]:
             bucket_entry = [{"alID": entry.get("alID"), "expand": {"trs": records}}]
             release = {"nyaa": extract_nyaa_torrents(bucket_entry), "ab": extract_ab_torrents(bucket_entry)}
             if release["nyaa"] or release["ab"]:
-                releases.append(release)
+                _add_release(releases, release)
     return releases
+
+
+def _add_release(releases: list[dict], release: dict) -> None:
+    """
+    Add a release, merging it into an earlier one that shares a Nyaa or AB
+    torrent ID - SeaDex lists a batch spanning two AniList entries under both.
+    A shared AB torrent remembers the other entry in altAlIDs, so AB can also
+    be searched with that entry's titles.
+    """
+    nyaa_ids = {m["nyaaId"] for m in release["nyaa"]}
+    ab_ids = {m["abTorrentId"] for m in release["ab"]}
+    for existing in releases:
+        if nyaa_ids & {m["nyaaId"] for m in existing["nyaa"]} or ab_ids & {m["abTorrentId"] for m in existing["ab"]}:
+            break
+    else:
+        releases.append(release)
+        return
+
+    known_nyaa = {m["nyaaId"] for m in existing["nyaa"]}
+    existing["nyaa"].extend(m for m in release["nyaa"] if m["nyaaId"] not in known_nyaa)
+    known_ab = {m["abTorrentId"]: m for m in existing["ab"]}
+    for meta in release["ab"]:
+        first = known_ab.get(meta["abTorrentId"])
+        if first is None:
+            existing["ab"].append(meta)
+        elif meta["alID"] != first["alID"] and meta["alID"] not in first.get("altAlIDs", []):
+            first.setdefault("altAlIDs", []).append(meta["alID"])
