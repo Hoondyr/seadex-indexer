@@ -4,7 +4,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
 
 from . import mapping, seadex, nyaa, torznab, anilist, ab
@@ -45,6 +45,7 @@ async def lifespan(app: FastAPI):
             "AB disabled - needs both AB_USERNAME and AB_PASSKEY, and a passkey of "
             f"32, 48 or 56 characters (got {len(settings.ab_passkey)})"
         )
+
 
     try:
         await mapping.load_mappings()
@@ -105,7 +106,7 @@ async def _resolve_anilist_ids_radarr(
     return ids
 
 
-async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[int] = None, year: Optional[int] = None, id_attrs: Optional[dict[str, str]] = None, source: str = "nyaa") -> tuple[str, Optional[int]]:
+async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[int] = None, year: Optional[int] = None, id_attrs: Optional[dict[str, str]] = None) -> tuple[str, Optional[int]]:
     """
     Run the full SeaDex -> Nyaa pipeline.
     Returns (Torznab XML, cache TTL) - upstream failures return a Torznab error
@@ -123,26 +124,22 @@ async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[
         logger.info(f"[{mode}] anilist={anilist_ids} - no SeaDex entries found, caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl
 
-    # The AB feed runs the same pipeline with the AB extract/fetch pair
-    if source == "ab":
-        label, extract, fetch = "AB", seadex.extract_ab_torrents, ab.fetch_all_torrents
-        error_text, missing = "All AB lookups failed", "no AB torrents found"
-    else:
-        label, extract, fetch = "Nyaa", seadex.extract_nyaa_torrents, nyaa.fetch_all_torrents
-        error_text, missing = "All Nyaa page fetches failed", "all Nyaa torrents deleted (404)"
+    # With AB credentials set, each release is served from AB when AB has all of it
+    if ab.is_enabled():
+        return await _build_ab_first(entries, anilist_ids, mode, season, year, id_attrs, t0)
 
-    nyaa_metas = extract(entries)
+    nyaa_metas = seadex.extract_nyaa_torrents(entries)
     if not nyaa_metas:
-        logger.info(f"[{mode}] anilist={anilist_ids} - no {label} torrents in SeaDex entries, caching {settings.negative_cache_ttl}s")
+        logger.info(f"[{mode}] anilist={anilist_ids} - no Nyaa torrents in SeaDex entries, caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl
 
-    torrents, failed = await fetch(nyaa_metas)
+    torrents, failed = await nyaa.fetch_all_torrents(nyaa_metas)
     if not torrents and failed:
-        logger.info(f"[{mode}] anilist={anilist_ids} - all {label} fetches failed, returning error (not cached)")
-        return torznab.error_xml(error_text), None
+        logger.info(f"[{mode}] anilist={anilist_ids} - all Nyaa fetches failed, returning error (not cached)")
+        return torznab.error_xml("All Nyaa page fetches failed"), None
     if not torrents:
-        # Every torrent the entry links to was deleted from Nyaa (or not found on AB) - a genuine miss
-        logger.info(f"[{mode}] anilist={anilist_ids} - {missing}, caching {settings.negative_cache_ttl}s")
+        # Every torrent the entry links to was deleted from Nyaa - a genuine miss
+        logger.info(f"[{mode}] anilist={anilist_ids} - all Nyaa torrents deleted (404), caching {settings.negative_cache_ttl}s")
         return torznab.empty_xml(mode), settings.negative_cache_ttl
 
     if failed:
@@ -164,12 +161,85 @@ async def _search_and_build(anilist_ids: list[int], mode: str, season: Optional[
     return torznab.build_results_xml(torrents, mode, season, year, id_attrs), settings.result_cache_ttl
 
 
+async def _build_ab_first(
+    entries: list[dict], anilist_ids: list[int], mode: str, season: Optional[int],
+    year: Optional[int], id_attrs: Optional[dict[str, str]], t0: float,
+) -> tuple[str, Optional[int]]:
+    """
+    AB-first pipeline: pair each release's Nyaa and AB copies, serve the AB copy
+    when every AB part was found, otherwise fall back to the Nyaa copy.
+    An AB lookup failure that forces a fallback makes the result partial.
+    """
+    releases = seadex.group_releases(entries)
+    if not releases:
+        logger.info(f"[{mode}] anilist={anilist_ids} - no Nyaa or AB torrents in SeaDex entries, caching {settings.negative_cache_ttl}s")
+        return torznab.empty_xml(mode), settings.negative_cache_ttl
+
+    ab_metas = [m for r in releases for m in r["ab"]]
+    ab_found, ab_failed = await ab.lookup(ab_metas) if ab_metas else ([], set())
+    by_ab_id = {t["abTorrentId"]: t for t in ab_found}
+
+    from_ab: dict[int, list[dict]] = {}
+    ab_failures = 0
+    for index, release in enumerate(releases):
+        part_ids = [m["abTorrentId"] for m in release["ab"]]
+        name = (release["ab"] or release["nyaa"])[0].get("releaseGroup") or "(no group)"
+        if part_ids and all(i in by_ab_id for i in part_ids):
+            from_ab[index] = [by_ab_id[i] for i in part_ids]
+            logger.debug(f"[AB] release {name}: serving {len(part_ids)} AB torrent(s)")
+            continue
+        if any(i in ab_failed for i in part_ids):
+            ab_failures += 1
+            reason = "AB lookup failed"
+        elif part_ids:
+            reason = f"AB has {sum(i in by_ab_id for i in part_ids)}/{len(part_ids)} parts"
+        else:
+            reason = "no AB copy"
+        logger.debug(f"[Nyaa] release {name}: {reason}, using {len(release['nyaa'])} Nyaa torrent(s)")
+
+    fallback_metas = [m for i, r in enumerate(releases) if i not in from_ab for m in r["nyaa"]]
+    nyaa_torrents, nyaa_failed = (
+        await nyaa.fetch_all_torrents(fallback_metas) if fallback_metas else ([], 0)
+    )
+    by_nyaa_id = {t["nyaaId"]: t for t in nyaa_torrents}
+
+    torrents: list[dict] = []
+    for index, release in enumerate(releases):
+        if index in from_ab:
+            torrents.extend(from_ab[index])
+        else:
+            torrents.extend(by_nyaa_id[m["nyaaId"]] for m in release["nyaa"] if m["nyaaId"] in by_nyaa_id)
+
+    ab_served = sum(len(t) for t in from_ab.values())
+    nyaa_served = len(torrents) - ab_served
+    failed = ab_failures > 0 or nyaa_failed > 0
+    sources = (
+        f"{ab_served} from AB, {nyaa_served} from Nyaa, "
+        f"{len(releases) - len(from_ab)} of {len(releases)} releases on Nyaa fallback, "
+        f"{len(ab_failed)} AB lookups failed, {nyaa_failed} Nyaa fetches failed"
+    )
+    elapsed = time.monotonic() - t0
+
+    if not torrents and failed:
+        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served ({sources}), returning error (not cached)")
+        return torznab.error_xml("All AB and Nyaa lookups failed"), None
+    if not torrents:
+        logger.info(f"[{mode}] anilist={anilist_ids} - nothing served ({sources}), caching {settings.negative_cache_ttl}s")
+        return torznab.empty_xml(mode), settings.negative_cache_ttl
+
+    ttl = PARTIAL_CACHE_TTL if failed else settings.result_cache_ttl
+    log = logger.warning if failed else logger.info
+    log(
+        f"[{mode}] anilist={anilist_ids} - {len(torrents)} results ({sources}) "
+        f"in {elapsed:.1f}s, caching {ttl}s{' (partial)' if failed else ''}"
+    )
+    return torznab.build_results_xml(torrents, mode, season, year, id_attrs), ttl
+
+
 # ── Sonarr endpoint ────────────────────────────────────────────────────────────
 
 @app.get("/sonarr/api")
-@app.get("/sonarr/ab/api")
 async def sonarr_api(
-    request: Request,
     t: str = Query(default=""),
     tvdbid: Optional[int] = Query(default=None),
     season: Optional[int] = Query(default=None),
@@ -181,44 +251,35 @@ async def sonarr_api(
     ep: Optional[int] = Query(default=None),
     apikey: Optional[str] = Query(default=None),
 ):
-    source = "ab" if request.url.path.startswith("/sonarr/ab") else "nyaa"
-    feed = "sonarr-ab" if source == "ab" else "sonarr"
-
     # Caps
     if t == "caps":
-        logger.info(f"{feed} caps request")
-        return xml_response(torznab.caps_xml("sonarr", source), CAPS_CONTENT_TYPE)
-
-    if source == "ab" and not ab.is_enabled():
-        return xml_response(torznab.error_xml("AB credentials not configured"))
+        logger.info("sonarr caps request")
+        return xml_response(torznab.caps_xml("sonarr"), CAPS_CONTENT_TYPE)
 
     # Prowlarr sends t=search with an empty q to verify the indexer is reachable
     if not tvdbid and (not q or q.strip() == ""):
-        logger.info(f"{feed} health check")
-        return xml_response(torznab.prowlarr_test_xml("sonarr", source))
+        logger.info("sonarr health check")
+        return xml_response(torznab.prowlarr_test_xml("sonarr"))
 
     # Real search - must have tvdbid + season
     if not tvdbid or season is None:
-        logger.debug(f"{feed} rejected: tvdbid={tvdbid} season={season} ep={ep} q={q!r}")
+        logger.debug(f"sonarr rejected: tvdbid={tvdbid} season={season} ep={ep} q={q!r}")
         return xml_response(torznab.empty_xml("sonarr"))
 
     anilist_ids = await _resolve_anilist_ids_sonarr(tvdbid, season)
     if not anilist_ids:
-        logger.info(f"{feed} tvdb={tvdbid} s={season} - no AniList mapping")
+        logger.info(f"sonarr tvdb={tvdbid} s={season} - no AniList mapping")
         return xml_response(torznab.empty_xml("sonarr"))
 
     # tvdb is in the key because the cached XML carries it as the tvdbid attr
-    cache_key = f"seadex:result:{feed}:al:{anilist_ids[0]}:s{season}:tvdb{tvdbid}"
+    cache_key = f"seadex:result:sonarr:al:{anilist_ids[0]}:s{season}:tvdb{tvdbid}"
     cached = cache_get(cache_key)
     if cached:
-        logger.info(f"Cache hit: {feed} anilist={anilist_ids[0]} s={season}")
+        logger.info(f"Cache hit: sonarr anilist={anilist_ids[0]} s={season}")
         return xml_response(cached)
 
-    logger.info(f"{feed} tvdb={tvdbid} s={season} -> anilist={anilist_ids}")
-    if source == "ab":
-        xml, ttl = await _search_and_build(anilist_ids, "sonarr", season, id_attrs={"tvdbid": str(tvdbid)}, source="ab")
-    else:
-        xml, ttl = await _search_and_build(anilist_ids, "sonarr", season, id_attrs={"tvdbid": str(tvdbid)})
+    logger.info(f"sonarr tvdb={tvdbid} s={season} -> anilist={anilist_ids}")
+    xml, ttl = await _search_and_build(anilist_ids, "sonarr", season, id_attrs={"tvdbid": str(tvdbid)})
     if ttl is not None:
         cache_set(cache_key, xml, ttl)
     return xml_response(xml)
@@ -227,9 +288,7 @@ async def sonarr_api(
 # ── Radarr endpoint ────────────────────────────────────────────────────────────
 
 @app.get("/radarr/api")
-@app.get("/radarr/ab/api")
 async def radarr_api(
-    request: Request,
     t: str = Query(default=""),
     tmdbid: Optional[int] = Query(default=None),
     imdbid: Optional[str] = Query(default=None),
@@ -240,25 +299,19 @@ async def radarr_api(
     offset: Optional[int] = Query(default=None),
     apikey: Optional[str] = Query(default=None),
 ):
-    source = "ab" if request.url.path.startswith("/radarr/ab") else "nyaa"
-    feed = "radarr-ab" if source == "ab" else "radarr"
-
     # Caps
     if t == "caps":
-        logger.info(f"{feed} caps request")
-        return xml_response(torznab.caps_xml("radarr", source), CAPS_CONTENT_TYPE)
-
-    if source == "ab" and not ab.is_enabled():
-        return xml_response(torznab.error_xml("AB credentials not configured"))
+        logger.info("radarr caps request")
+        return xml_response(torznab.caps_xml("radarr"), CAPS_CONTENT_TYPE)
 
     # Prowlarr sends t=search with an empty q to verify the indexer is reachable
     if not tmdbid and not imdbid and (not q or q.strip() == ""):
-        logger.info(f"{feed} health check")
-        return xml_response(torznab.prowlarr_test_xml("radarr", source))
+        logger.info("radarr health check")
+        return xml_response(torznab.prowlarr_test_xml("radarr"))
 
     anilist_ids = await _resolve_anilist_ids_radarr(tmdbid, imdbid)
     if not anilist_ids:
-        logger.info(f"{feed} tmdb={tmdbid} imdb={imdbid} - no AniList mapping")
+        logger.info(f"radarr tmdb={tmdbid} imdb={imdbid} - no AniList mapping")
         return xml_response(torznab.empty_xml("radarr"))
 
     # Radarr reads tmdbid, and imdb as the bare number without the "tt" prefix
@@ -270,22 +323,19 @@ async def radarr_api(
         id_attrs["imdb"] = imdb_num
 
     # Requested IDs are in the key because the cached XML carries them as attrs
-    cache_key = f"seadex:result:{feed}:al:{anilist_ids[0]}:tmdb{tmdbid}:imdb{imdb_num}"
+    cache_key = f"seadex:result:radarr:al:{anilist_ids[0]}:tmdb{tmdbid}:imdb{imdb_num}"
     cached = cache_get(cache_key)
     if cached:
-        logger.info(f"Cache hit: {feed} anilist={anilist_ids[0]}")
+        logger.info(f"Cache hit: radarr anilist={anilist_ids[0]}")
         return xml_response(cached)
 
     year, year_ok = await anilist.fetch_year(anilist_ids[0])
-    logger.info(f"{feed} tmdb={tmdbid} imdb={imdbid} -> anilist={anilist_ids} year={year}")
-    if source == "ab":
-        xml, ttl = await _search_and_build(anilist_ids, "radarr", year=year, id_attrs=id_attrs, source="ab")
-    else:
-        xml, ttl = await _search_and_build(anilist_ids, "radarr", year=year, id_attrs=id_attrs)
+    logger.info(f"radarr tmdb={tmdbid} imdb={imdbid} -> anilist={anilist_ids} year={year}")
+    xml, ttl = await _search_and_build(anilist_ids, "radarr", year=year, id_attrs=id_attrs)
     # Titles built without the year tag (AniList lookup failed) may not be
     # recognised by Radarr - cache them briefly so the tag appears once it's back
     if ttl is not None and not year_ok and ttl > PARTIAL_CACHE_TTL:
-        logger.info(f"{feed} anilist={anilist_ids[0]} - AniList year lookup failed, caching {PARTIAL_CACHE_TTL}s")
+        logger.info(f"radarr anilist={anilist_ids[0]} - AniList year lookup failed, caching {PARTIAL_CACHE_TTL}s")
         ttl = PARTIAL_CACHE_TTL
     if ttl is not None:
         cache_set(cache_key, xml, ttl)

@@ -43,11 +43,10 @@ def _insert_year_tag(title: str, year: int) -> str:
     return _insert_before_quality(title, f"({year})")
 
 
-def _caps_xml(mode: str, source: str = "nyaa") -> str:
+def _caps_xml(mode: str) -> str:
     """Return the capabilities XML for either 'sonarr' or 'radarr' mode."""
-    label = "SeaDex AB" if source == "ab" else "SeaDex"
     if mode == "sonarr":
-        title = f"{label} Sonarr"
+        title = "SeaDex Sonarr"
         searching = """
     <search available="yes" supportedParams="q"/>
     <tv-search available="yes" supportedParams="q,tvdbid,season,ep"/>
@@ -60,7 +59,7 @@ def _caps_xml(mode: str, source: str = "nyaa") -> str:
       <subcat id="5070" name="Anime"/>
     </category>"""
     else:
-        title = f"{label} Radarr"
+        title = "SeaDex Radarr"
         searching = """
     <search available="yes" supportedParams="q"/>
     <tv-search available="no" supportedParams=""/>
@@ -85,14 +84,10 @@ def _caps_xml(mode: str, source: str = "nyaa") -> str:
 </caps>"""
 
 
-def _prowlarr_test_xml(mode: str, source: str = "nyaa") -> str:
+def _prowlarr_test_xml(mode: str) -> str:
     """Return a minimal valid RSS feed for Prowlarr health checks."""
     cat = "5070" if mode == "sonarr" else "2070"
     title = "SeaDex Sonarr Indexer" if mode == "sonarr" else "SeaDex Radarr Indexer"
-    view, download = "https://nyaa.si/view/1", "https://nyaa.si/download/1.torrent"
-    if source == "ab":
-        title = title.replace("SeaDex", "SeaDex AB")
-        view = download = "https://seadex.moe/ab/1"
     dummy_title = "Fullmetal Alchemist Brotherhood [SeaDexBest]" if mode == "sonarr" \
         else "Sword of the Stranger [SeaDexBest]"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -103,11 +98,11 @@ def _prowlarr_test_xml(mode: str, source: str = "nyaa") -> str:
     <description>Best anime releases via SeaDex</description>
     <item>
       <title><![CDATA[{dummy_title}]]></title>
-      <guid>{download}</guid>
-      <comments>{view}</comments>
-      <link>{download}</link>
+      <guid>https://nyaa.si/download/1.torrent</guid>
+      <comments>https://nyaa.si/view/1</comments>
+      <link>https://nyaa.si/download/1.torrent</link>
       <pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate>
-      <enclosure url="{download}" length="1000000000" type="application/x-bittorrent"/>
+      <enclosure url="https://nyaa.si/download/1.torrent" length="1000000000" type="application/x-bittorrent"/>
       <torznab:attr name="category" value="{cat}"/>
       <torznab:attr name="seeders" value="100"/>
       <torznab:attr name="peers" value="100"/>

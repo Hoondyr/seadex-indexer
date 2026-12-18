@@ -118,26 +118,26 @@ async def _fetch_one(meta: dict, client: httpx.AsyncClient) -> object:
                 await asyncio.sleep(wait)
             _last_start = asyncio.get_event_loop().time()
 
-        logger.debug(f"Fetching Nyaa page: {url}")
+        logger.debug(f"[Nyaa] fetching page: {url}")
         try:
             resp = await client.get(url)
             if resp.status_code == 404:
-                logger.warning(f"Nyaa torrent {nyaa_id} not found (404) - deleted from Nyaa, skipping")
+                logger.warning(f"[Nyaa] torrent {nyaa_id} not found (404) - deleted from Nyaa, skipping")
                 return _GONE
             resp.raise_for_status()
             result = _scrape_html(resp.text, nyaa_id, meta)
             if result:
                 logger.debug(
-                    f"Scraped nyaa/{nyaa_id}: title={result['title']!r} "
+                    f"[Nyaa] scraped /{nyaa_id}: title={result['title']!r} "
                     f"size={result['size']} seeders={result['seeders']} "
                     f"hash={result['hash'][:8] + '...' if result['hash'] else 'none'}"
                 )
             return result
         except httpx.HTTPStatusError as e:
-            logger.warning(f"Nyaa HTTP error for {nyaa_id}: {e.response.status_code}")
+            logger.warning(f"[Nyaa] HTTP error for {nyaa_id}: {e.response.status_code}")
             return None
         except Exception as e:
-            logger.warning(f"Nyaa fetch failed for {nyaa_id}: {e}")
+            logger.warning(f"[Nyaa] fetch failed for {nyaa_id}: {e}")
             return None
 
 
@@ -158,7 +158,7 @@ async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
 
         failed = [meta for meta, r in zip(metas, raw) if r is None]
         if failed:
-            logger.info(f"Nyaa: retrying {len(failed)} failed fetches")
+            logger.info(f"[Nyaa] retrying {len(failed)} failed fetches")
             retry_tasks = [_fetch_one(meta, client) for meta in failed]
             retry_raw = await asyncio.gather(*retry_tasks)
             raw = [r for r in raw if r is not None] + retry_raw
@@ -167,7 +167,7 @@ async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
     gone = sum(1 for r in raw if r is _GONE)
     failed_count = sum(1 for r in raw if r is None)
 
-    summary = f"Nyaa: fetched {len(results)}/{len(metas)} torrent pages"
+    summary = f"[Nyaa] fetched {len(results)}/{len(metas)} torrent pages"
     if gone or failed_count:
         summary += f" ({gone} deleted, {failed_count} failed)"
     logger.info(summary)

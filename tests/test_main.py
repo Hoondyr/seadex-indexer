@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import re
 import time
 
 import pytest
@@ -182,19 +184,15 @@ def test_health(monkeypatch, loaded, status):
     assert resp.json()["mappings_loaded"] is loaded
 
 
-# ── AB endpoints ───────────────────────────────────────────────────────────────
+# ── AB first, Nyaa as fallback ─────────────────────────────────────────────────
 
-ENTRY_AB = {
-    "alID": 154587,
-    "expand": {"trs": [
-        {"tracker": "AB", "url": "/torrents.php?id=10&torrentid=1", "isBest": True},
-        {"tracker": "AB", "url": "/torrents.php?id=10&torrentid=2", "isBest": False},
-    ]},
-}
-ENTRY_NYAA_ONLY = {
-    "alID": 154587,
-    "expand": {"trs": [{"tracker": "Nyaa", "url": "https://nyaa.si/view/1", "isBest": True}]},
-}
+def rec(tracker, id, group="PMR", best=True, dual=False):
+    url = f"https://nyaa.si/view/{id}" if tracker == "Nyaa" else f"/torrents.php?id=10&torrentid={id}"
+    return {"tracker": tracker, "url": url, "releaseGroup": group, "isBest": best, "dualAudio": dual}
+
+
+def entry(*records):
+    return {"alID": 154587, "expand": {"trs": list(records)}}
 
 
 @pytest.fixture
@@ -204,95 +202,140 @@ def ab_enabled(monkeypatch):
 
 
 @pytest.fixture
-def fake_ab_search(monkeypatch):
-    """Like fake_search, but records the source too."""
-    calls = []
+def pipeline(monkeypatch, make_torrent):
+    """
+    Fake SeaDex / AB / Nyaa. Set state["entries"], state["ab_found"] (abTorrentIds
+    AB has), state["ab_failed"], state["nyaa_failed"]; read the recorded calls.
+    """
+    state = {"entries": [], "ab_found": set(), "ab_failed": set(), "nyaa_failed": 0,
+             "ab_calls": [], "nyaa_calls": []}
 
-    async def fake(anilist_ids, mode, season=None, year=None, id_attrs=None, source="nyaa"):
-        calls.append({"anilist_ids": anilist_ids, "mode": mode, "source": source})
-        return "<rss><channel><item/></channel></rss>", 7200
-
-    monkeypatch.setattr(main, "_search_and_build", fake)
-    return calls
-
-
-@pytest.mark.parametrize("entries, ab_ok, ab_failed, expected_ttl, kind", [
-    (None, 0, 0, None, "error"),                     # SeaDex request failed
-    ([], 0, 0, "negative", "empty"),                 # no SeaDex entry
-    ([ENTRY_NYAA_ONLY], 0, 0, "negative", "empty"),  # entry has no AB torrents
-    ([ENTRY_AB], 0, 2, None, "error"),               # every AB lookup failed
-    ([ENTRY_AB], 0, 0, "negative", "empty"),         # none found on AB
-    ([ENTRY_AB], 1, 1, "partial", "items"),          # some AB lookups failed
-    ([ENTRY_AB], 2, 0, "result", "items"),           # full result
-])
-def test_ab_search_outcomes(monkeypatch, make_torrent, entries, ab_ok, ab_failed, expected_ttl, kind):
     async def fake_query(ids):
-        return entries
+        return state["entries"]
 
-    async def fake_fetch(metas):
-        return [make_torrent(nyaaId=str(i), minimumRatio="1") for i in range(ab_ok)], ab_failed
+    async def fake_lookup(metas):
+        state["ab_calls"].append([m["abTorrentId"] for m in metas])
+        found = [
+            make_torrent(nyaaId=f"ab{m['abTorrentId']}", link=f"https://example.invalid/ab/{m['abTorrentId']}",
+                         abTorrentId=m["abTorrentId"], minimumRatio="1")
+            for m in metas if m["abTorrentId"] in state["ab_found"]
+        ]
+        return found, {m["abTorrentId"] for m in metas} & state["ab_failed"]
 
-    async def nyaa_must_not_run(metas):
-        raise AssertionError("Nyaa fetched for an AB search")
+    async def fake_nyaa(metas):
+        state["nyaa_calls"].append([m["nyaaId"] for m in metas])
+        ok = metas[state["nyaa_failed"]:]
+        return [make_torrent(nyaaId=m["nyaaId"]) for m in ok], state["nyaa_failed"]
 
     monkeypatch.setattr(seadex, "query_seadex", fake_query)
-    monkeypatch.setattr(ab, "fetch_all_torrents", fake_fetch)
-    monkeypatch.setattr(nyaa, "fetch_all_torrents", nyaa_must_not_run)
+    monkeypatch.setattr(ab, "lookup", fake_lookup)
+    monkeypatch.setattr(nyaa, "fetch_all_torrents", fake_nyaa)
+    return state
 
-    xml, ttl = asyncio.run(main._search_and_build([154587], "sonarr", 1, id_attrs={"tvdbid": "424536"}, source="ab"))
 
-    assert ttl == {
-        None: None,
-        "negative": settings.negative_cache_ttl,
-        "partial": main.PARTIAL_CACHE_TTL,
-        "result": settings.result_cache_ttl,
-    }[expected_ttl]
-    if kind == "error":
-        assert "<error " in xml
-    elif kind == "empty":
-        assert xml == torznab.empty_xml("sonarr")
-    else:
-        assert xml.count("<item>") == ab_ok
-        assert 'name="minimumratio"' in xml
+def search():
+    return asyncio.run(main._search_and_build([154587], "sonarr", 1, id_attrs={"tvdbid": "424536"}))
+
+
+def links(xml):
+    return [link.split("/")[-1] for link in re.findall(r"<item>.*?<link>([^<]+)</link>", xml, re.DOTALL)]
+
+
+def test_ab_copy_replaces_nyaa(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2))], ab_found={2})
+    xml, ttl = search()
+    assert links(xml) == ["2"]
+    assert pipeline["nyaa_calls"] in ([], [[]])
+    assert ttl == settings.result_cache_ttl
+
+
+def test_missing_on_ab_falls_back_to_nyaa(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2))])
+    xml, ttl = search()
+    assert links(xml) == ["1.torrent"]
+    assert ttl == settings.result_cache_ttl
+
+
+def test_ab_failure_falls_back_with_short_ttl(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2))], ab_failed={2})
+    xml, ttl = search()
+    assert links(xml) == ["1.torrent"]
+    assert ttl == main.PARTIAL_CACHE_TTL
+
+
+def test_split_ab_copy_needs_every_part(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2), rec("AB", 3))], ab_found={2})
+    assert links(search()[0]) == ["1.torrent"]
+
+    pipeline.update(ab_found={2, 3}, nyaa_calls=[])
+    assert links(search()[0]) == ["2", "3"]
+    assert pipeline["nyaa_calls"] in ([], [[]])
+
+
+def test_ab_only_release_with_missing_part_serves_nothing(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("AB", 2), rec("AB", 3))], ab_found={2})
+    xml, ttl = search()
+    assert xml == torznab.empty_xml("sonarr")
+    assert ttl == settings.negative_cache_ttl
+
+    pipeline.update(ab_failed={3})
+    xml, ttl = search()
+    assert "<error " in xml
+    assert ttl is None
+
+
+def test_mixed_releases_keep_order(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(
+        rec("Nyaa", 1, group="A"),
+        rec("AB", 2, group="B"),
+        rec("Nyaa", 3, group="C"), rec("AB", 4, group="C"),
+    )], ab_found={2})
+    assert links(search()[0]) == ["1.torrent", "2", "3.torrent"]
+    assert pipeline["nyaa_calls"] == [["1", "3"]]
+
+
+def test_no_ab_records_skips_ab(monkeypatch, ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("Nyaa", 2, best=False))])
+    xml_on, ttl_on = search()
+    assert pipeline["ab_calls"] == []
+    monkeypatch.setattr(settings, "ab_passkey", "")
+    assert search() == (xml_on, ttl_on)
+
+
+def test_ab_disabled_never_calls_ab(pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2))], ab_found={2})
+    xml, ttl = search()
+    assert pipeline["ab_calls"] == []
+    assert links(xml) == ["1.torrent"]
+
+
+def test_everything_failed_is_error(ab_enabled, pipeline):
+    pipeline.update(entries=[entry(rec("Nyaa", 1), rec("AB", 2))], ab_failed={2}, nyaa_failed=1)
+    xml, ttl = search()
+    assert "<error " in xml
+    assert ttl is None
+
+
+def test_logs_name_the_source(ab_enabled, pipeline, caplog):
+    caplog.set_level(logging.INFO)
+    pipeline.update(entries=[entry(rec("Nyaa", 1, group="A"), rec("AB", 2, group="B"))], ab_found={2})
+    search()
+    summary = [r.getMessage() for r in caplog.records if r.name == "app.main"][-1]
+    assert "1 from AB" in summary and "1 from Nyaa" in summary
 
 
 @pytest.mark.parametrize("mode", ["sonarr", "radarr"])
-def test_ab_unconfigured_errors(mode, fake_ab_search):
-    caps = client.get(f"/{mode}/ab/api", params={"t": "caps"})
-    assert f"SeaDex AB {mode.capitalize()}" in caps.text
-    for params in ({"t": "search", "q": ""}, {"t": "tvsearch", "tvdbid": 424536, "season": 1, "tmdbid": 128}):
-        resp = client.get(f"/{mode}/ab/api", params=params)
-        assert "<error " in resp.text
-        assert "AB credentials not configured" in resp.text
-    assert fake_ab_search == []
+def test_ab_routes_removed(mode):
+    assert client.get(f"/{mode}/ab/api", params={"t": "caps"}).status_code == 404
 
 
-@pytest.mark.parametrize("mode", ["sonarr", "radarr"])
-def test_ab_ping(mode, ab_enabled, fake_ab_search):
-    resp = client.get(f"/{mode}/ab/api", params={"t": "search", "q": ""})
-    assert resp.text.count("<item>") == 1
-    assert "https://seadex.moe/ab/1" in resp.text
-    assert fake_ab_search == []
-
-
-def test_ab_sonarr_cache_key_separate(monkeypatch, ab_enabled, fake_ab_search):
-    monkeypatch.setattr(mapping, "lookup_tvdb", lambda tvdb, season: [154587])
-    params = {"t": "tvsearch", "tvdbid": 424536, "season": 1}
-    client.get("/sonarr/api", params=params)
-    client.get("/sonarr/ab/api", params=params)
-    client.get("/sonarr/ab/api", params=params)  # cache hit
-    assert [c["source"] for c in fake_ab_search] == ["nyaa", "ab"]
-    assert "seadex:result:sonarr:al:154587:s1:tvdb424536" in cache._cache
-    assert "seadex:result:sonarr-ab:al:154587:s1:tvdb424536" in cache._cache
-
-
-def test_ab_radarr_cache_key_separate(monkeypatch, ab_enabled, fake_ab_search):
-    monkeypatch.setattr(mapping, "lookup_tmdb_movie", lambda tmdb: [164])
-
-    async def fake_year(anilist_id):
-        return 1997, True
-
-    monkeypatch.setattr(anilist, "fetch_year", fake_year)
-    client.get("/radarr/ab/api", params={"t": "movie", "tmdbid": 128})
-    assert [c["source"] for c in fake_ab_search] == ["ab"]
-    assert "seadex:result:radarr-ab:al:164:tmdb128:imdb" in cache._cache
+def test_debug_logs_each_release_source(ab_enabled, pipeline, caplog):
+    caplog.set_level(logging.DEBUG, logger="app.main")
+    pipeline.update(entries=[entry(rec("Nyaa", 1, group="A"), rec("Nyaa", 3, group="B"), rec("AB", 2, group="B"),
+                                   rec("Nyaa", 5, group="C"), rec("AB", 4, group="C"))],
+                    ab_found={2}, ab_failed={4})
+    search()
+    lines = [r.getMessage() for r in caplog.records if r.name == "app.main"]
+    assert any(l.startswith("[AB] release B") for l in lines)
+    assert any(l.startswith("[Nyaa] release A") and "no AB copy" in l for l in lines)
+    assert any(l.startswith("[Nyaa] release C") and "AB lookup failed" in l for l in lines)
