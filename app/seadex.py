@@ -1,6 +1,7 @@
 import logging
 import re
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -111,4 +112,40 @@ def extract_nyaa_torrents(entries: list[dict]) -> list[dict]:
             })
 
     logger.debug(f"Extracted {len(torrents)} Nyaa torrents ({skipped} non-Nyaa skipped)")
+    return torrents
+
+
+def extract_ab_torrents(entries: list[dict]) -> list[dict]:
+    """
+    Extract AB torrent metadata from SeaDex entries.
+    Returns a flat list of torrent dicts with abGroupId, abTorrentId, alID,
+    best, tags, releaseGroup and features (full-length video file count).
+    """
+    torrents = []
+    skipped = 0
+    for entry in entries:
+        trs = entry.get("expand", {}).get("trs", []) or []
+        for torrent in trs:
+            if torrent.get("tracker") != "AB":
+                skipped += 1
+                continue
+
+            query = parse_qs(urlparse(torrent.get("url", "")).query)
+            group_id = (query.get("id") or [""])[0]
+            torrent_id = (query.get("torrentid") or [""])[0]
+            if not (group_id.isdigit() and torrent_id.isdigit()):
+                logger.debug(f"Skipping AB torrent without IDs: url={torrent.get('url')!r}")
+                continue
+
+            torrents.append({
+                "abGroupId": int(group_id),
+                "abTorrentId": int(torrent_id),
+                "alID": entry.get("alID"),
+                "best": torrent.get("isBest") is True,
+                "tags": torrent.get("tags") or [],
+                "releaseGroup": torrent.get("releaseGroup", ""),
+                "features": _count_features(torrent.get("files") or []),
+            })
+
+    logger.debug(f"Extracted {len(torrents)} AB torrents ({skipped} non-AB skipped)")
     return torrents

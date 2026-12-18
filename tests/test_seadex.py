@@ -109,3 +109,23 @@ def test_query_without_ids_skips_request(mock_http):
 
     mock_http(handler)
     assert asyncio.run(seadex.query_seadex([])) == []
+
+
+def test_extract_ab_torrents_skips_other_trackers():
+    entries = [{
+        "alID": 154587,
+        "expand": {"trs": [
+            {"tracker": "Nyaa", "url": "https://nyaa.si/view/1961373", "isBest": True},
+            {"tracker": "AB", "url": "/torrents.php?id=86576&torrentid=1167293",
+             "isBest": True, "tags": ["Dual Audio"], "releaseGroup": "PMR",
+             "files": [{"name": "Frieren.mkv", "length": 20 * GIB}]},
+            {"tracker": "AB", "url": "/torrents.php?torrentid=5&id=6", "isBest": False, "tags": None},
+            {"tracker": "AB", "url": "/torrents.php?id=7"},  # no torrentid - skipped
+        ]},
+    }, {"alID": 1}]
+    assert seadex.extract_ab_torrents(entries) == [
+        {"abGroupId": 86576, "abTorrentId": 1167293, "alID": 154587, "best": True,
+         "tags": ["Dual Audio"], "releaseGroup": "PMR", "features": 1},
+        {"abGroupId": 6, "abTorrentId": 5, "alID": 154587, "best": False,
+         "tags": [], "releaseGroup": "", "features": 0},
+    ]

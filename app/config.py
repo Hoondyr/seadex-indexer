@@ -21,5 +21,9 @@ class Settings(BaseSettings):
     nyaa_batch_interval: float = 1.0    # minimum seconds between request starts
     nyaa_concurrency: int = 2           # max in-flight requests at once
 
+    # AB (optional - the /ab/ endpoints stay off unless both are set)
+    ab_username: str = ""
+    ab_passkey: str = ""
+
 
 settings = Settings()
