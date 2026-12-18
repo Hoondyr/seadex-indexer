@@ -1,6 +1,13 @@
+import asyncio
+import json
+import logging
+import time
+
+import httpx
 import pytest
 
-from app import ab, seadex
+from app import ab, anilist, seadex
+from app.config import USER_AGENT, settings
 
 GIB = 1024 ** 3
 
@@ -128,3 +135,169 @@ def test_to_torrent_features_fallback():
     mapped = [{"name": f["filename"], "length": f["size"]} for f in PMR["FileList"]]
     assert ab._to_torrent(TV_GROUP, PMR, META)["features"] == seadex._count_features(mapped) == 2
     assert ab._to_torrent(TV_GROUP, PMR, {**META, "features": 3})["features"] == 3
+
+
+# ── Search client ──────────────────────────────────────────────────────────────
+
+PASSKEY = "k" * 32
+TITLES = ["Sousou no Frieren", "Frieren: Beyond Journey's End", "Frieren", "Frieren TV", "Fifth"]
+EMPTY = {"Groups": [], "Pagination": {"Current": 1, "Max": 1.0}}
+
+
+@pytest.fixture
+def ab_on(monkeypatch):
+    """AB credentials set, and AniList titles served from a fake."""
+    monkeypatch.setattr(settings, "ab_username", "someone")
+    monkeypatch.setattr(settings, "ab_passkey", PASSKEY)
+    calls = []
+
+    async def fake_titles(anilist_id):
+        calls.append(anilist_id)
+        return list(TITLES), True
+
+    monkeypatch.setattr(anilist, "fetch_titles", fake_titles)
+    return calls
+
+
+def responder(mock_http, *responses):
+    """Serve responses in order (the last one repeats); returns the request log."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        r = responses[min(len(requests), len(responses)) - 1]
+        return r if isinstance(r, httpx.Response) else httpx.Response(200, json=r)
+
+    mock_http(handler)
+    return requests
+
+
+def run(metas):
+    return asyncio.run(ab.fetch_all_torrents(metas))
+
+
+@pytest.mark.parametrize("username, passkey, enabled", [
+    ("", "k" * 32, False),
+    ("someone", "", False),
+    ("someone", "k" * 31, False),
+    ("someone", "k" * 32, True),
+    ("someone", "k" * 48, True),
+    ("someone", "k" * 56, True),
+])
+def test_is_enabled(monkeypatch, username, passkey, enabled):
+    monkeypatch.setattr(settings, "ab_username", username)
+    monkeypatch.setattr(settings, "ab_passkey", passkey)
+    assert ab.is_enabled() is enabled
+
+
+def test_finds_torrent_on_first_title(mock_http, ab_on):
+    requests = responder(mock_http, SAMPLE)
+    torrents, failed = run([META])
+    assert failed == 0
+    assert [t["viewUrl"] for t in torrents] == [f"{ab.BASE_URL}/torrents.php?id=86576&torrentid=1167293"]
+    [req] = requests
+    params = dict(req.url.params)
+    assert req.url.path == "/scrape.php"
+    assert params["type"] == "anime"
+    assert params["limit"] == "50"
+    assert params["searchstr"] == TITLES[0]
+    assert params["torrent_pass"] == PASSKEY
+    assert params["username"] == "someone"
+    assert req.headers["user-agent"] == USER_AGENT
+
+
+def test_falls_back_to_next_title(mock_http, ab_on):
+    requests = responder(mock_http, EMPTY, SAMPLE)
+    torrents, failed = run([META])
+    assert (len(torrents), failed) == (1, 0)
+    assert [r.url.params["searchstr"] for r in requests] == TITLES[:2]
+
+
+def test_follows_second_page_only(mock_http, ab_on):
+    page1 = {"Groups": [SAMPLE["Groups"][0]], "Pagination": {"Current": 1, "Max": 3.0}}
+    requests = responder(mock_http, page1, {**SAMPLE, "Pagination": {"Current": 2, "Max": 3.0}})
+    torrents, failed = run([META])
+    assert (len(torrents), failed) == (1, 0)
+    assert [(r.url.params["searchstr"], r.url.params["page"]) for r in requests] == [
+        (TITLES[0], "1"), (TITLES[0], "2"),
+    ]
+
+
+def test_gives_up_after_title_and_page_caps(mock_http, ab_on):
+    requests = responder(mock_http, {"Groups": [], "Pagination": {"Current": 1, "Max": 9.0}})
+    assert run([META]) == ([], 0)
+    assert len(requests) == ab.AB_MAX_TITLES * ab.AB_MAX_PAGES
+
+
+def test_not_found_is_not_failed(mock_http, ab_on):
+    responder(mock_http, SAMPLE)
+    assert run([{**META, "abTorrentId": 1}]) == ([], 0)
+
+
+def test_error_field_counts_as_failed(mock_http, ab_on):
+    requests = responder(mock_http, {"error": "Invalid passkey"})
+    assert run([META]) == ([], 1)
+    assert len(requests) == 2  # one retry
+
+
+def test_non_json_counts_as_failed(mock_http, ab_on):
+    responder(mock_http, httpx.Response(200, text="<html>maintenance</html>"))
+    assert run([META]) == ([], 1)
+
+
+def test_retry_then_success(mock_http, ab_on):
+    responder(mock_http, httpx.Response(500), SAMPLE)
+    torrents, failed = run([META])
+    assert (len(torrents), failed) == (1, 0)
+
+
+def test_bom_tolerated(mock_http, ab_on):
+    body = b"\xef\xbb\xbf" + json.dumps(SAMPLE).encode()
+    responder(mock_http, httpx.Response(200, content=body, headers={"content-type": "application/json"}))
+    assert len(run([META])[0]) == 1
+
+
+def test_titles_lookup_failed(mock_http, monkeypatch, ab_on):
+    async def failing_titles(anilist_id):
+        return [], False
+
+    monkeypatch.setattr(anilist, "fetch_titles", failing_titles)
+    requests = responder(mock_http, SAMPLE)
+    assert run([META, {**META, "abTorrentId": 1105146}]) == ([], 2)
+    assert requests == []
+
+
+def test_one_search_serves_several_torrents(mock_http, ab_on):
+    requests = responder(mock_http, SAMPLE)
+    torrents, failed = run([META, {**META, "abTorrentId": 1105146, "best": False}])
+    assert (len(torrents), failed, len(requests)) == (2, 0, 1)
+
+
+def test_deadline_counts_unsettled_as_failed(mock_http, monkeypatch, ab_on):
+    monkeypatch.setattr(ab, "AB_DEADLINE", 0)
+    requests = responder(mock_http, SAMPLE)
+    assert run([META]) == ([], 1)
+    assert requests == []
+
+
+def test_pacer_gap(mock_http, monkeypatch, ab_on):
+    monkeypatch.setattr(ab, "AB_REQUEST_INTERVAL", 0.05)
+    starts = []
+
+    def handler(request):
+        starts.append(time.monotonic())
+        return httpx.Response(200, json=SAMPLE)
+
+    mock_http(handler)
+    run([META, {**META, "alID": 1}])
+    assert len(starts) == 2
+    assert starts[1] - starts[0] >= 0.05
+
+
+def test_passkey_never_logged(mock_http, caplog, ab_on):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    responder(mock_http, httpx.Response(500))
+    assert run([META]) == ([], 1)
+    assert PASSKEY not in caplog.text
+    assert "torrent_pass=***" in caplog.text

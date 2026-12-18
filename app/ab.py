@@ -1,13 +1,52 @@
+import asyncio
+import json
 import logging
 import re
 from datetime import datetime, timezone
 from html import unescape
+from typing import Optional
 
+import httpx
+
+from . import anilist
+from .config import USER_AGENT, settings
 from .seadex import _count_features
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://animebytes.tv"
+SEARCH_URL = f"{BASE_URL}/scrape.php"
+
+AB_REQUEST_INTERVAL = 3.0   # minimum seconds between request starts
+AB_MAX_TITLES = 4           # titles tried per SeaDex entry
+AB_MAX_PAGES = 2            # result pages read per title
+AB_DEADLINE = 60            # seconds one fetch_all_torrents call may spend
+_PASSKEY_LENGTHS = (32, 48, 56)
+
+# One request at a time across all searches
+_pacer_lock = asyncio.Lock()
+_last_start = 0.0
+
+_PASSKEY_RE = re.compile(r"torrent_pass=[^&\s\"]+")
+
+
+class _PasskeyFilter(logging.Filter):
+    """Mask the passkey in request URLs that httpx logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "torrent_pass=" in message:
+            record.msg = _PASSKEY_RE.sub("torrent_pass=***", message)
+            record.args = ()
+        return True
+
+
+logging.getLogger("httpx").addFilter(_PasskeyFilter())
+
+
+def is_enabled() -> bool:
+    """True when AB credentials are set and the passkey length is valid."""
+    return bool(settings.ab_username) and len(settings.ab_passkey) in _PASSKEY_LENGTHS
 
 _PROPERTY_SPLIT_RE = re.compile(r" \| | / ")
 _DROPPED_PROPERTIES = {"freeleech", "free"}
@@ -92,3 +131,122 @@ def _to_torrent(group: dict, torrent: dict, meta: dict) -> dict:
         "minimumRatio": "1",
         "minimumSeedTime": str(259200 + 18000 * (size // 1024 ** 3)),
     }
+
+
+async def _request(client: httpx.AsyncClient, title: str, page: int, deadline: float) -> object:
+    """One paced search request. Returns the response dict, None on failure, or _DEADLINE."""
+    global _last_start
+    loop = asyncio.get_running_loop()
+    async with _pacer_lock:
+        wait = max(0.0, _last_start + AB_REQUEST_INTERVAL - loop.time())
+        if loop.time() + wait >= deadline:
+            return _DEADLINE
+        if wait:
+            await asyncio.sleep(wait)
+        _last_start = loop.time()
+
+    params = {
+        "username": settings.ab_username,
+        "torrent_pass": settings.ab_passkey,
+        "type": "anime",
+        "searchstr": title,
+        "limit": "50",
+        "page": str(page),
+    }
+    try:
+        resp = await client.get(SEARCH_URL, params=params)
+        if resp.status_code != 200:
+            logger.warning(f"AB search failed for {title!r} page {page}: HTTP {resp.status_code}")
+            return None
+        data = json.loads(resp.content.decode("utf-8-sig"))
+    except Exception as e:
+        logger.warning(f"AB search failed for {title!r} page {page}: {type(e).__name__}")
+        return None
+    if not isinstance(data, dict) or data.get("error"):
+        logger.warning(f"AB search for {title!r} returned an error response")
+        return None
+    return data
+
+
+_DEADLINE = object()
+
+
+async def _search(client: httpx.AsyncClient, title: str, page: int, deadline: float) -> Optional[dict]:
+    """Search once, retrying a failure once through the pacer. None if it still failed."""
+    for attempt in range(2):
+        data = await _request(client, title, page, deadline)
+        if data is _DEADLINE:
+            logger.warning(f"AB search for {title!r} skipped - search deadline reached")
+            return None
+        if data is not None:
+            return data
+    return None
+
+
+async def _fetch_entry(
+    client: httpx.AsyncClient, al_id: int, metas: list[dict], deadline: float,
+) -> tuple[list[dict], int]:
+    """Find one SeaDex entry's AB torrents. Returns (torrents, failed count)."""
+    titles, ok = await anilist.fetch_titles(al_id)
+    if not ok:
+        return [], len(metas)
+
+    wanted: dict[int, list[dict]] = {}
+    for meta in metas:
+        wanted.setdefault(meta["abGroupId"], []).append(meta)
+
+    found: list[dict] = []
+    for title in titles[:AB_MAX_TITLES]:
+        for page in range(1, AB_MAX_PAGES + 1):
+            data = await _search(client, title, page, deadline)
+            if data is None:
+                return found, sum(len(m) for m in wanted.values())
+
+            for group in data.get("Groups") or []:
+                group_metas = wanted.pop(int(group.get("ID") or -1), None)
+                if not group_metas:
+                    continue
+                by_id = {int(t.get("ID") or -1): t for t in group.get("Torrents") or []}
+                for meta in group_metas:
+                    torrent = by_id.get(meta["abTorrentId"])
+                    if torrent is None:
+                        logger.info(f"AB torrent {meta['abTorrentId']} not in its group - skipping")
+                        continue
+                    found.append(_to_torrent(group, torrent, meta))
+
+            max_pages = (data.get("Pagination") or {}).get("Max") or 1
+            if not wanted or page >= max_pages:
+                break
+        if not wanted:
+            break
+
+    if wanted:
+        logger.info(f"AB: {sum(len(m) for m in wanted.values())} torrents for anilist={al_id} not found")
+    return found, 0
+
+
+async def fetch_all_torrents(metas: list[dict]) -> tuple[list[dict], int]:
+    """
+    Look up SeaDex's AB torrents, searching by each entry's AniList titles.
+    Requests are paced globally and the whole call is bounded by AB_DEADLINE.
+    Torrents not found count as neither found nor failed.
+    Returns (torrents, number of torrents whose lookup failed).
+    """
+    deadline = asyncio.get_running_loop().time() + AB_DEADLINE
+    by_entry: dict[int, list[dict]] = {}
+    for meta in metas:
+        by_entry.setdefault(meta["alID"], []).append(meta)
+
+    results: list[dict] = []
+    failed = 0
+    async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
+        for al_id, entry_metas in by_entry.items():
+            found, entry_failed = await _fetch_entry(client, al_id, entry_metas, deadline)
+            results.extend(found)
+            failed += entry_failed
+
+    summary = f"AB: found {len(results)}/{len(metas)} torrents"
+    if failed:
+        summary += f" ({failed} failed)"
+    logger.info(summary)
+    return results, failed

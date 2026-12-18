@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from app import cache, nyaa
+from app import ab, cache, nyaa
 from app.config import settings
 
 
@@ -19,6 +19,9 @@ def fresh_state(monkeypatch):
     monkeypatch.setattr(nyaa, "_pacer_lock", asyncio.Lock())
     monkeypatch.setattr(nyaa, "_last_start", 0.0)
     monkeypatch.setattr(settings, "nyaa_batch_interval", 0.0)
+    monkeypatch.setattr(ab, "_pacer_lock", asyncio.Lock())
+    monkeypatch.setattr(ab, "_last_start", 0.0)
+    monkeypatch.setattr(ab, "AB_REQUEST_INTERVAL", 0.0)
     yield
     cache.cache_clear()
 
