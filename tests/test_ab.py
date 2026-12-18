@@ -226,7 +226,7 @@ def test_follows_second_page_only(mock_http, ab_on):
 def test_gives_up_after_title_and_page_caps(mock_http, ab_on):
     requests = responder(mock_http, {"Groups": [], "Pagination": {"Current": 1, "Max": 9.0}})
     assert run([META]) == ([], 0)
-    assert len(requests) == ab.AB_MAX_TITLES * ab.AB_MAX_PAGES
+    assert len(requests) == min(ab.AB_MAX_TITLES, len(ab._search_titles(TITLES))) * ab.AB_MAX_PAGES
 
 
 def test_not_found_is_not_failed(mock_http, ab_on):
@@ -374,10 +374,6 @@ def test_lookup_deadline_marks_rest_failed(mock_http, monkeypatch, ab_on):
     assert asyncio.run(ab.lookup(metas)) == ([], {1167293, 1105146})
 
 
-def test_deadline_is_30():
-    assert ab.AB_DEADLINE == 30
-
-
 def test_lookup_retries_not_found_under_other_entries(mock_http, monkeypatch, ab_on):
     searched = []
 
@@ -452,9 +448,111 @@ def test_titles_failure_of_one_entry_does_not_fail_torrents_found_elsewhere(mock
     ("Some Show 3rd Cour", "Some Show"),
     ("Sousou no Frieren", "Sousou no Frieren"),
     ("Season 2", "Season 2"),
+    # markers the round-1 audit found AB doesn't carry
+    ("Date A Live V", "Date A Live"),
+    ("OBSOLETE Part II", "OBSOLETE"),
+    ("Gakusen Toshi Asterisk 2", "Gakusen Toshi Asterisk"),
+    ("Spice and Wolf II Specials", "Spice and Wolf"),
+    ("Uchi no Maid ga Uzasugiru! OVA", "Uchi no Maid ga Uzasugiru!"),
+    ("Golden Kamuy 2nd Season OVA", "Golden Kamuy"),
+    ("Bakuman. 2nd Season Special", "Bakuman."),
+    ("Arifureta Shokugyou de Sekai Saikyou 2nd season Special", "Arifureta Shokugyou de Sekai Saikyou"),
+    ("Nine 3: Kanketsu-hen", "Nine"),
+    ("SHAMAN KING (2021)", "SHAMAN KING"),
+    ("Ranma 1/2 (2024) 2nd Season", "Ranma 1/2"),
+    ("Girls und Panzer: Saishuushou 2", "Girls und Panzer"),
+    ("Blue Exorcist: The Movie", "Blue Exorcist"),
 ])
 def test_season_stripped_title(title, base):
-    assert ab._strip_season(title) == base
+    assert ab._strip_markers(ab._normalize(title)) == base
+
+
+@pytest.mark.parametrize("title, cut", [
+    ("Mushoku Tensei: Isekai Ittara Honki Dasu Part 2 - Eris no Goblin Toubatsu", "Mushoku Tensei"),
+    ("Overlord: Ple Ple Pleiades - Nazarick Saidai no Kiki", "Overlord"),
+    ("Fate/stay night: Unlimited Blade Works 2nd Season - sunny day", "Fate/stay night"),
+    ("Sakamoto desu ga?: Sakamoto Deshita?", "Sakamoto desu ga?"),
+    ("FAIRY TAIL × RAVE", "FAIRY TAIL"),
+    ("Re:Zero kara Hajimeru Isekai Seikatsu", "Re:Zero kara Hajimeru Isekai Seikatsu"),
+    ("Hunter x Hunter (2011)", "Hunter x Hunter (2011)"),
+])
+def test_subtitle_cut(title, cut):
+    assert ab._cut_subtitle(title) == cut
+
+
+@pytest.mark.parametrize("title, normal", [
+    ("Space☆Dandy", "Space Dandy"),
+    ("SPY×FAMILY", "SPYxFAMILY"),
+    ("Frieren: Beyond Journey’s End", "Frieren: Beyond Journey's End"),
+    ("Love Live! The Movie – Finale", "Love Live! The Movie - Finale"),
+])
+def test_normalize(title, normal):
+    assert ab._normalize(title) == normal
+
+
+def test_search_titles_order():
+    titles = ["Mushoku Tensei: Isekai Ittara Honki Dasu Part 2 - Eris no Goblin Toubatsu",
+              "Mushoku Tensei: Jobless Reincarnation Cour 2 - Eris the Goblin Slayer",
+              "무직전생", "Mushoku Tensei Cour 2 Special"]
+    assert ab._search_titles(titles) == [
+        titles[0], titles[1],
+        "Mushoku Tensei: Isekai Ittara Honki Dasu - Eris no Goblin Toubatsu",
+        "Mushoku Tensei: Jobless Reincarnation - Eris the Goblin Slayer",
+        "Mushoku Tensei",
+    ]
+
+
+def test_search_titles_skip_non_latin_synonyms():
+    titles = ["Cowboy Bebop", "카우보이 비밥", "קאובוי ביבופ", "Kaubōi Bibappu"]
+    assert ab._search_titles(titles) == ["Cowboy Bebop", "Kaubōi Bibappu"]
+
+
+def test_title_cap_is_6():
+    assert ab.AB_MAX_TITLES == 6
+
+
+def test_moved_torrent_found_in_another_group(mock_http, ab_on):
+    # SeaDex names group 86576, but AB moved the torrent into group 23163
+    moved = {**TV_GROUP, "ID": 23163, "Torrents": [PMR]}
+    responder(mock_http, {**SAMPLE, "Groups": [{**TV_GROUP, "Torrents": []}, moved]})
+    torrents, failed = run([META])
+    assert failed == 0
+    assert [t["viewUrl"] for t in torrents] == [f"{ab.BASE_URL}/torrents.php?id=23163&torrentid=1167293"]
+
+
+def test_torrent_missing_from_its_group_keeps_searching(mock_http, ab_on):
+    moved = {**TV_GROUP, "ID": 23163, "Torrents": [PMR]}
+    requests = responder(mock_http, {**SAMPLE, "Groups": [{**TV_GROUP, "Torrents": []}]},
+                         {**SAMPLE, "Groups": [moved]})
+    torrents, failed = run([META])
+    assert (len(torrents), failed, len(requests)) == (1, 0, 2)
+
+
+def test_deadline_scales_with_entries(mock_http, monkeypatch, ab_on):
+    budgets = []
+    real = ab._request
+
+    async def spy(client, title, page, deadline):
+        budgets.append(deadline - asyncio.get_running_loop().time())
+        return await real(client, title, page, deadline)
+
+    monkeypatch.setattr(ab, "_request", spy)
+    responder(mock_http, EMPTY)
+    asyncio.run(ab.lookup([{**META, "alID": 1}]))
+    one = budgets[0]
+    budgets.clear()
+    asyncio.run(ab.lookup([{**META, "alID": 1}, {**META, "alID": 2, "abTorrentId": 5}]))
+    two = budgets[0]
+    budgets.clear()
+    asyncio.run(ab.lookup([{**META, "alID": i, "abTorrentId": i} for i in range(1, 11)]))
+    ten = budgets[0]
+    assert ab.AB_DEADLINE - 1 < one <= ab.AB_DEADLINE
+    assert 2 * ab.AB_DEADLINE - 1 < two <= 2 * ab.AB_DEADLINE
+    assert ab.AB_MAX_DEADLINE - 1 < ten <= ab.AB_MAX_DEADLINE
+
+
+def test_deadline_values():
+    assert (ab.AB_DEADLINE, ab.AB_MAX_DEADLINE) == (45, 90)
 
 
 def test_season_titles_fall_back_to_series_title(mock_http, monkeypatch, ab_on):

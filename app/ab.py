@@ -18,16 +18,28 @@ BASE_URL = "https://animebytes.tv"
 SEARCH_URL = f"{BASE_URL}/scrape.php"
 
 AB_REQUEST_INTERVAL = 3.0   # minimum seconds between request starts
-AB_MAX_TITLES = 4           # titles tried per SeaDex entry
+AB_MAX_TITLES = 6           # titles tried per SeaDex entry
 AB_MAX_PAGES = 2            # result pages read per title
-AB_DEADLINE = 30            # seconds one lookup call may spend
+AB_DEADLINE = 45            # seconds one lookup call may spend per SeaDex entry
+AB_MAX_DEADLINE = 90        # seconds one lookup call may spend at most
 _PASSKEY_LENGTHS = (32, 48, 56)
-# A trailing season / part / cour marker: AB often names every season's group
-# after the series alone, so season-suffixed titles find nothing
-_SEASON_SUFFIX_RE = re.compile(
-    r"[\s:\-]+(?:\d+(?:st|nd|rd|th)\s+(?:season|part|cour)|(?:season|part|cour)\s+\d+)\s*$",
+# AB's search only matches when every word is in the group's name, and AB
+# files later seasons, OVAs, specials and movies under the series name alone,
+# so AniList titles carrying those markers find nothing
+_ROMAN = r"(?:II|III|IV|V|VI|VII|VIII|IX|X)"
+_SEASON = r"(?:\d+(?:st|nd|rd|th)\s+(?:season|part|cour)|(?:season|part|cour)\s+(?:\d+|" + _ROMAN + r"))"
+_MID_SEASON_RE = re.compile(r"\s+" + _SEASON + r"\b", re.IGNORECASE)
+_TRAILING_MARKER_RE = re.compile(
+    r"(?:[\s:\-]+(?:" + _SEASON + r"|ova|oad|ona|specials?|(?:the\s+)?movie"
+    r"|final|finale|kanketsu-hen|saishuushou(?:\s+\d+)?)|\s+(?:" + _ROMAN + r"|\d{1,2}))\s*$",
     re.IGNORECASE,
 )
+_ONLY_MARKER_RE = re.compile(r"^(?:season|part|cour)$", re.IGNORECASE)
+# A subtitle after ": ", " - ", " ~" or a " × " crossover
+_SUBTITLE_RE = re.compile(r"(?::\s|\s[-–~]\s?|\s×\s).*$")
+_SYMBOL_RE = re.compile(r"[☆★♪♡∬]")
+_YEAR_RE = re.compile(r"\(\d{4}\)")
+_NON_LATIN_RE = re.compile(r"[^\x00-\u024F\u2000-\u206F]")
 
 # One request at a time across all searches
 _pacer_lock = asyncio.Lock()
@@ -59,20 +71,47 @@ _GROUP_PROPERTY_PREFIXES = ("softsubs", "hardsubs", "raw", "translated")
 _PAREN_RE = re.compile(r"\(([^)]*)\)")
 
 
-def _strip_season(title: str) -> str:
-    """The title with any trailing season, part or cour markers removed."""
+def _normalize(title: str) -> str:
+    """The title as AB writes it: x for ×, no decorative symbols or (year), plain quotes and dashes."""
+    title = title.replace("×", "x").replace("’", "'").replace("‘", "'").replace("–", "-")
+    title = _YEAR_RE.sub(" ", _SYMBOL_RE.sub(" ", title))
+    return " ".join(title.split())
+
+
+def _strip_markers(title: str) -> str:
+    """The title without season / part / cour markers, or trailing OVA, special, movie or final markers."""
+    original = title
+    title = _MID_SEASON_RE.sub("", title).rstrip(" :-")
     while True:
-        base = _SEASON_SUFFIX_RE.sub("", title)
+        base = _TRAILING_MARKER_RE.sub("", title).strip()
         if base == title or not base:
-            return title
+            break
         title = base
+    return title if title and not _ONLY_MARKER_RE.match(title) else original
+
+
+def _cut_subtitle(title: str) -> str:
+    """The title before its first subtitle separator."""
+    return _SUBTITLE_RE.sub("", title).strip() or title
 
 
 def _search_titles(titles: list[str]) -> list[str]:
-    """AniList's romaji and English titles, then the same with the season stripped, then synonyms."""
+    """
+    AniList's romaji and English titles as they are, then the same two
+    normalised with markers stripped, then cut at the subtitle, then the
+    synonyms normalised and stripped. Non-Latin titles are skipped.
+    """
+    primary = titles[:2]
+    candidates = (
+        primary
+        + [_strip_markers(_normalize(t)) for t in primary]
+        + [_strip_markers(_normalize(_cut_subtitle(t))) for t in primary]
+        + [_strip_markers(_normalize(t)) for t in titles[2:]]
+    )
     result: list[str] = []
-    for title in titles[:2] + [_strip_season(t) for t in titles[:2]] + titles[2:]:
-        if title.lower() not in (r.lower() for r in result):
+    for title in candidates:
+        title = title.strip(" :-")
+        if title and not _NON_LATIN_RE.search(title) and title.lower() not in (r.lower() for r in result):
             result.append(title)
     return result
 
@@ -217,24 +256,28 @@ async def _search(client: httpx.AsyncClient, title: str, page: int, deadline: fl
     return None
 
 
-def _match(data: dict, wanted: dict[int, dict]) -> list[dict]:
-    """Pull every wanted torrent out of one search response (removing it from wanted)."""
+def _match(data: dict, wanted: dict[int, dict], logged: set[int]) -> list[dict]:
+    """
+    Pull every wanted torrent out of one search response (removing it from
+    wanted). Torrents are matched by ID in any group, since AB sometimes moves
+    a torrent to another group than the one SeaDex links.
+    """
     found: list[dict] = []
     for group in data.get("Groups") or []:
         if not isinstance(group, dict):
             continue
         group_id = _as_int(group.get("ID"))
-        group_metas = [m for m in wanted.values() if m["abGroupId"] == group_id]
-        if not group_metas:
-            continue
-        by_id = {_as_int(t.get("ID")): t for t in group.get("Torrents") or [] if isinstance(t, dict)}
-        for meta in group_metas:
-            del wanted[meta["abTorrentId"]]
-            torrent = by_id.get(meta["abTorrentId"])
-            if torrent is None:
-                logger.info(f"[AB] torrent {meta['abTorrentId']} not in its group - skipping")
-                continue
-            found.append(_to_torrent(group, torrent, meta))
+        torrents = [t for t in group.get("Torrents") or [] if isinstance(t, dict)]
+        for torrent in torrents:
+            meta = wanted.pop(_as_int(torrent.get("ID")), None)
+            if meta is not None:
+                if meta["abGroupId"] != group_id:
+                    logger.info(f"[AB] torrent {meta['abTorrentId']} found in group {group_id}, not {meta['abGroupId']}")
+                found.append(_to_torrent(group, torrent, meta))
+        for meta in wanted.values():
+            if meta["abGroupId"] == group_id and meta["abTorrentId"] not in logged:
+                logged.add(meta["abTorrentId"])
+                logger.info(f"[AB] torrent {meta['abTorrentId']} not in its group {group_id} - still searching")
     return found
 
 
@@ -250,11 +293,11 @@ async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
     entry in the search (each torrent's own entry first) until all are found.
     Every response is matched against all torrents still wanted, so a search
     with one entry's titles can find another entry's torrents.
-    Requests are paced globally and the whole call is bounded by AB_DEADLINE.
+    Requests are paced globally and the whole call is bounded by AB_DEADLINE
+    per entry, at most AB_MAX_DEADLINE.
     Returns (torrents found, abTorrentIds whose lookup failed); anything in
     neither is not on AB.
     """
-    deadline = asyncio.get_running_loop().time() + AB_DEADLINE
     wanted: dict[int, dict] = {}
     order: list[int] = []
     for meta in metas:
@@ -262,12 +305,14 @@ async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
         for al_id in [meta["alID"], *meta.get("altAlIDs", [])]:
             if al_id not in order:
                 order.append(al_id)
+    deadline = asyncio.get_running_loop().time() + min(AB_DEADLINE * len(order), AB_MAX_DEADLINE)
     total = len(wanted)
 
     results: list[dict] = []
     failed: set[int] = set()
     titles_failed: set[int] = set()
     searched: set[str] = set()
+    logged: set[int] = set()
     async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
         for al_id in order:
             if not wanted:
@@ -288,7 +333,7 @@ async def lookup(metas: list[dict]) -> tuple[list[dict], set[int]]:
                     if data is None:
                         aborted = True
                         break
-                    results.extend(_match(data, wanted))
+                    results.extend(_match(data, wanted, logged))
                     max_pages = _as_int((data.get("Pagination") or {}).get("Max")) or 1
                     if not wanted or page >= max_pages:
                         break
