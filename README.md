@@ -58,7 +58,12 @@ Add two separate indexers - one for Sonarr, one for Radarr:
 2. Set Indexer name to whatever you like
 3. For Sonarr: URL = `http://your-host-here:3232/sonarr`
 4. For Radarr: URL = `http://your-host-here:3232/radarr`
-5. Click **Test** and **Save**
+5. If you set `API_KEY`, enter the same value in the indexer's **API Key** field
+6. Click **Test** and **Save**
+
+### API key (optional)
+
+Set `API_KEY` to make `/sonarr/api`, `/radarr/api` and `POST /cache/clear` answer only requests that send that key as `apikey`. Recommended when AB is enabled, since AB result links carry your passkey. Without it, anyone who can reach the port can read the feeds. Leave it empty to keep the indexer open. The key isn't encrypted in transit, so put a reverse proxy with HTTPS in front if the indexer is reachable over an untrusted network.
 
 ### AB (optional)
 
@@ -357,6 +362,7 @@ Returns mapping index counts and last refresh time. Pass `tvdb`+`season`, `tmdb`
 
 ```
 POST /cache/clear
+POST /cache/clear?apikey=<API_KEY>
 ```
 
-Clears all in-memory cached results.
+Clears all in-memory cached results. When `API_KEY` is set, the key is required (HTTP 401 otherwise).

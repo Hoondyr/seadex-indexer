@@ -410,3 +410,81 @@ def test_ab_off_titles_have_no_source_tag(pipeline):
     pipeline.update(entries=[entry(rec("Nyaa", 1))])
     [title] = titles(search()[0])
     assert title.endswith("[SeaDexBest]")
+
+
+# ── Optional API key ──────────────────────────────────────────────────────────
+
+KEY = "s3cret-key"
+FEED_REQUESTS = [
+    ("/sonarr/api", {"t": "caps"}),
+    ("/sonarr/api", {"t": "search", "q": ""}),
+    ("/sonarr/api", {"t": "tvsearch", "tvdbid": "424536", "season": "1"}),
+    ("/radarr/api", {"t": "caps"}),
+    ("/radarr/api", {"t": "search", "q": ""}),
+    ("/radarr/api", {"t": "movie", "tmdbid": "283984"}),
+]
+
+
+@pytest.mark.parametrize("path, params", FEED_REQUESTS[::3])
+@pytest.mark.parametrize("apikey", [None, "anything"])
+def test_api_key_unset_allows_any(path, params, apikey):
+    sent = {**params, **({"apikey": apikey} if apikey else {})}
+    assert "<caps>" in client.get(path, params=sent).text
+
+
+@pytest.mark.parametrize("path, params", FEED_REQUESTS)
+@pytest.mark.parametrize("apikey", [None, "", "wrong"])
+def test_api_key_rejects_wrong_or_missing(monkeypatch, path, params, apikey):
+    monkeypatch.setattr(settings, "api_key", KEY)
+    sent = {**params, **({"apikey": apikey} if apikey is not None else {})}
+    resp = client.get(path, params=sent)
+    assert resp.status_code == 200
+    assert '<error code="100" description="Incorrect user credentials"/>' in resp.text
+    assert KEY not in resp.text
+
+
+@pytest.mark.parametrize("path", ["/sonarr/api", "/radarr/api"])
+def test_api_key_correct_allows(monkeypatch, path):
+    monkeypatch.setattr(settings, "api_key", KEY)
+    assert "<caps>" in client.get(path, params={"t": "caps", "apikey": KEY}).text
+    ping = client.get(path, params={"t": "search", "q": "", "apikey": KEY}).text
+    assert "<item>" in ping and "<error" not in ping
+
+
+def test_api_key_checked_before_cache(monkeypatch):
+    monkeypatch.setattr(settings, "api_key", KEY)
+    monkeypatch.setattr(mapping, "lookup_tvdb", lambda tvdbid, season: [154587])
+    cache.cache_set("seadex:result:sonarr:al:154587:s1:tvdb424536", "<rss>cached</rss>", 600)
+    params = {"t": "tvsearch", "tvdbid": "424536", "season": "1"}
+    assert "cached" not in client.get("/sonarr/api", params={**params, "apikey": "wrong"}).text
+    assert "cached" in client.get("/sonarr/api", params={**params, "apikey": KEY}).text
+
+
+def test_cache_clear_needs_key(monkeypatch):
+    monkeypatch.setattr(settings, "api_key", KEY)
+    cache.cache_set("k", "v", 600)
+    assert client.post("/cache/clear").status_code == 401
+    assert client.post("/cache/clear", params={"apikey": "wrong"}).status_code == 401
+    assert cache.cache_get("k") == "v"
+    resp = client.post("/cache/clear", params={"apikey": KEY})
+    assert resp.status_code == 200 and resp.json() == {"cleared": 1}
+
+
+def test_cache_clear_open_without_key():
+    assert client.post("/cache/clear").status_code == 200
+
+
+def test_health_and_debug_open_with_key(monkeypatch):
+    monkeypatch.setattr(settings, "api_key", KEY)
+    assert client.get("/health").status_code != 401
+    assert client.get("/debug").status_code == 200
+
+
+def test_access_log_masks_apikey():
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 0, '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", "GET", "/sonarr/api?t=caps&apikey=s3cret-key&cat=5070", "1.1", 200), None,
+    )
+    assert main._ApiKeyFilter().filter(record)
+    assert "s3cret-key" not in record.getMessage()
+    assert "apikey=***&cat=5070" in record.getMessage()

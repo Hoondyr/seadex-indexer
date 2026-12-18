@@ -1,5 +1,7 @@
 import asyncio
+import hmac
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -20,6 +22,23 @@ logging.basicConfig(
 if settings.log_level.upper() != "DEBUG":
     logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+
+_APIKEY_RE = re.compile(r"(apikey=)[^&\s]*", re.IGNORECASE)
+
+
+class _ApiKeyFilter(logging.Filter):
+    """Mask the apikey query param (right or wrong) in uvicorn's access log lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _APIKEY_RE.sub(r"\1***", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_ApiKeyFilter())
 
 XML_CONTENT_TYPE = "application/rss+xml; charset=utf-8"
 CAPS_CONTENT_TYPE = "application/xml; charset=utf-8"
@@ -80,6 +99,18 @@ app = FastAPI(title="SeaDex Indexer", lifespan=lifespan)
 
 def xml_response(content: str, content_type: str = XML_CONTENT_TYPE) -> Response:
     return Response(content=content, media_type=content_type)
+
+
+def _key_ok(apikey: Optional[str]) -> bool:
+    """True when no API_KEY is set, or the request's apikey matches it."""
+    if not settings.api_key:
+        return True
+    return hmac.compare_digest((apikey or "").encode(), settings.api_key.encode())
+
+
+def _bad_key_response() -> Response:
+    # Torznab code 100 - Prowlarr reports it as an authentication failure
+    return xml_response(torznab.error_xml("Incorrect user credentials", 100))
 
 
 async def _resolve_anilist_ids_sonarr(tvdbid: int, season: int) -> list[int]:
@@ -263,6 +294,10 @@ async def sonarr_api(
     ep: Optional[int] = Query(default=None),
     apikey: Optional[str] = Query(default=None),
 ):
+    if not _key_ok(apikey):
+        logger.warning("sonarr request rejected - missing or wrong apikey")
+        return _bad_key_response()
+
     # Caps
     if t == "caps":
         logger.info("sonarr caps request")
@@ -311,6 +346,10 @@ async def radarr_api(
     offset: Optional[int] = Query(default=None),
     apikey: Optional[str] = Query(default=None),
 ):
+    if not _key_ok(apikey):
+        logger.warning("radarr request rejected - missing or wrong apikey")
+        return _bad_key_response()
+
     # Caps
     if t == "caps":
         logger.info("radarr caps request")
@@ -405,7 +444,10 @@ async def debug(
 # ── Cache clear ───────────────────────────────────────────────────────────────────
 
 @app.post("/cache/clear")
-async def clear_cache():
+async def clear_cache(apikey: Optional[str] = None):
+    if not _key_ok(apikey):
+        logger.warning("Cache clear rejected - missing or wrong apikey")
+        return JSONResponse({"error": "Incorrect user credentials"}, status_code=401)
     count = cache_clear()
     logger.info(f"Cache cleared: {count} entries removed")
     return {"cleared": count}

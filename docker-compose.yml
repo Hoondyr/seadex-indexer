@@ -16,5 +16,6 @@ services:
       # - NYAA_BATCH_INTERVAL=1.0      # seconds between Nyaa requests
       # - NYAA_CONCURRENCY=2           # max simultaneous Nyaa fetches
       # - LOG_LEVEL=INFO
+      # - API_KEY=               # optional, required as apikey by the feeds
       # - AB_USERNAME=           # optional, prefer AB copies
       # - AB_PASSKEY=
