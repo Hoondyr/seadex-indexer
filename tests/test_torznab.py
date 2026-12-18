@@ -143,3 +143,33 @@ def test_caps(mode, search_tag, params):
     search = root.find(f"searching/{search_tag}")
     assert search.get("available") == "yes"
     assert search.get("supportedParams") == params
+
+
+# ── AB items and feed labels ───────────────────────────────────────────────────
+
+def test_ab_item_attrs(make_torrent):
+    t = make_torrent(downloadVolumeFactor="1", uploadVolumeFactor="1", minimumRatio="1", minimumSeedTime="277200")
+    [(_, attrs)] = parse_items(torznab.build_results_xml([t], "sonarr", 1))
+    assert attrs["downloadvolumefactor"] == "1"
+    assert attrs["uploadvolumefactor"] == "1"
+    assert attrs["minimumratio"] == "1"
+    assert attrs["minimumseedtime"] == "277200"
+
+
+def test_nyaa_item_unchanged(make_torrent):
+    [(_, attrs)] = parse_items(torznab.build_results_xml([make_torrent()], "sonarr", 1))
+    assert attrs["downloadvolumefactor"] == "0"
+    assert attrs["uploadvolumefactor"] == "1"
+    assert "minimumratio" not in attrs
+    assert "minimumseedtime" not in attrs
+
+
+def test_ab_caps_and_ping():
+    assert 'title="SeaDex AB Sonarr"' in torznab.caps_xml("sonarr", "ab")
+    assert 'title="SeaDex AB Radarr"' in torznab.caps_xml("radarr", "ab")
+    ping = torznab.prowlarr_test_xml("radarr", "ab")
+    assert "https://seadex.moe/ab/1" in ping
+    assert "nyaa.si" not in ping
+    assert len(parse_items(ping)) == 1
+    assert torznab.caps_xml("sonarr") == torznab.caps_xml("sonarr", "nyaa")
+    assert torznab.prowlarr_test_xml("sonarr") == torznab.prowlarr_test_xml("sonarr", "nyaa")

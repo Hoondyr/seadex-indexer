@@ -43,10 +43,11 @@ def _insert_year_tag(title: str, year: int) -> str:
     return _insert_before_quality(title, f"({year})")
 
 
-def _caps_xml(mode: str) -> str:
+def _caps_xml(mode: str, source: str = "nyaa") -> str:
     """Return the capabilities XML for either 'sonarr' or 'radarr' mode."""
+    label = "SeaDex AB" if source == "ab" else "SeaDex"
     if mode == "sonarr":
-        title = "SeaDex Sonarr"
+        title = f"{label} Sonarr"
         searching = """
     <search available="yes" supportedParams="q"/>
     <tv-search available="yes" supportedParams="q,tvdbid,season,ep"/>
@@ -59,7 +60,7 @@ def _caps_xml(mode: str) -> str:
       <subcat id="5070" name="Anime"/>
     </category>"""
     else:
-        title = "SeaDex Radarr"
+        title = f"{label} Radarr"
         searching = """
     <search available="yes" supportedParams="q"/>
     <tv-search available="no" supportedParams=""/>
@@ -84,10 +85,14 @@ def _caps_xml(mode: str) -> str:
 </caps>"""
 
 
-def _prowlarr_test_xml(mode: str) -> str:
+def _prowlarr_test_xml(mode: str, source: str = "nyaa") -> str:
     """Return a minimal valid RSS feed for Prowlarr health checks."""
     cat = "5070" if mode == "sonarr" else "2070"
     title = "SeaDex Sonarr Indexer" if mode == "sonarr" else "SeaDex Radarr Indexer"
+    view, download = "https://nyaa.si/view/1", "https://nyaa.si/download/1.torrent"
+    if source == "ab":
+        title = title.replace("SeaDex", "SeaDex AB")
+        view = download = "https://seadex.moe/ab/1"
     dummy_title = "Fullmetal Alchemist Brotherhood [SeaDexBest]" if mode == "sonarr" \
         else "Sword of the Stranger [SeaDexBest]"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -98,11 +103,11 @@ def _prowlarr_test_xml(mode: str) -> str:
     <description>Best anime releases via SeaDex</description>
     <item>
       <title><![CDATA[{dummy_title}]]></title>
-      <guid>https://nyaa.si/download/1.torrent</guid>
-      <comments>https://nyaa.si/view/1</comments>
-      <link>https://nyaa.si/download/1.torrent</link>
+      <guid>{download}</guid>
+      <comments>{view}</comments>
+      <link>{download}</link>
       <pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate>
-      <enclosure url="https://nyaa.si/download/1.torrent" length="1000000000" type="application/x-bittorrent"/>
+      <enclosure url="{download}" length="1000000000" type="application/x-bittorrent"/>
       <torznab:attr name="category" value="{cat}"/>
       <torznab:attr name="seeders" value="100"/>
       <torznab:attr name="peers" value="100"/>
@@ -165,6 +170,13 @@ def _build_item(t: dict, mode: str, season: Optional[int] = None, year: Optional
             for name, value in (id_attrs or {}).items()
         )
 
+    # AB items carry the tracker's seeding rule and real freeleech multipliers
+    seed_attr_str = "".join(
+        f'\n      <torznab:attr name="{name}" value="{escape(t[key])}"/>'
+        for name, key in (("minimumratio", "minimumRatio"), ("minimumseedtime", "minimumSeedTime"))
+        if key in t
+    )
+
     return f"""
     <item>
       <title><![CDATA[{full_title}]]></title>
@@ -175,9 +187,9 @@ def _build_item(t: dict, mode: str, season: Optional[int] = None, year: Optional
       <enclosure url="{escape(t['link'])}" length="{t['size']}" type="application/x-bittorrent"/>
       <torznab:attr name="category" value="{cat}"/>
       <torznab:attr name="seeders" value="{t['seeders']}"/>
-      <torznab:attr name="peers" value="{t['peers']}"/>{hash_attr}{id_attr_str}
-      <torznab:attr name="downloadvolumefactor" value="0"/>
-      <torznab:attr name="uploadvolumefactor" value="1"/>
+      <torznab:attr name="peers" value="{t['peers']}"/>{hash_attr}{id_attr_str}{seed_attr_str}
+      <torznab:attr name="downloadvolumefactor" value="{escape(t.get('downloadVolumeFactor', '0'))}"/>
+      <torznab:attr name="uploadvolumefactor" value="{escape(t.get('uploadVolumeFactor', '1'))}"/>
     </item>"""
 
 
