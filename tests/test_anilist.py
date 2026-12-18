@@ -46,3 +46,50 @@ def test_network_error_is_a_failure(mock_http):
 
     mock_http(handler)
     assert asyncio.run(anilist.fetch_year(164)) == (None, False)
+
+
+# ── Search titles (AB) ─────────────────────────────────────────────────────────
+
+def titles_response():
+    return httpx.Response(200, json={"data": {"Media": {
+        "title": {"romaji": "Sousou no Frieren", "english": "Frieren: Beyond Journey's End"},
+        "synonyms": ["sousou no frieren", "", "Frieren"],
+    }}})
+
+
+def test_fetch_titles_order_and_dedupe(mock_http):
+    mock_http(lambda request: titles_response())
+    assert asyncio.run(anilist.fetch_titles(154587)) == (
+        ["Sousou no Frieren", "Frieren: Beyond Journey's End", "Frieren"], True,
+    )
+
+
+def test_fetch_titles_cached(mock_http):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return titles_response()
+
+    mock_http(handler)
+    first = asyncio.run(anilist.fetch_titles(154587))
+    assert asyncio.run(anilist.fetch_titles(154587)) == first
+    assert len(calls) == 1
+
+
+def test_fetch_titles_404(mock_http):
+    mock_http(lambda request: httpx.Response(404, json={"data": {"Media": None}}))
+    assert asyncio.run(anilist.fetch_titles(999999999)) == ([], True)
+
+
+def test_fetch_titles_failure_not_cached(mock_http):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(500) if len(calls) == 1 else titles_response()
+
+    mock_http(handler)
+    assert asyncio.run(anilist.fetch_titles(154587)) == ([], False)
+    assert asyncio.run(anilist.fetch_titles(154587))[1] is True
+    assert len(calls) == 2
